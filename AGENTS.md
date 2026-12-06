@@ -226,7 +226,7 @@ R=$(osascript -e 'tell application "System Events" to tell process "iPhone Mirro
 - **入力欄は `contenteditable="plaintext-only"`**。`[contenteditable=true]` では見つからない。`[contenteditable]` で引く。提案の Tab ピルは `[data-suggestion] kbd` で、タップで入力欄に Tab の keydown を送る（iOS のキーボードに Tab が無いため）
 - **ページの添付は MIME で選別し、扱えないものを黙って捨てる。** 受けるのは `image/jpeg|png|gif|webp`、PDF、テキストだけ。写真ライブラリの写真は HEIC で届き、何も起きないように見えた。capture フェーズの `change` で HEIC を JPEG（長辺 2048）に置き換えてから、ページに `change` を流し直す
 - **カメラは `NSCameraUsageDescription` が無いと、Take Photo or Video を押した瞬間にアプリが落ちる。** ビデオに切り替えるとマイクも要るので `NSMicrophoneUsageDescription` も `project.yml` に入れてある。録画した動画は、ページが受けないので黙って落ちる（直していない）
-- **ページの `console` は `[canopy] ` で始まる行だけが `.public` で os_log に出る。** それ以外は `.private` なので、実機のログでは `<private>` になる。注入スクリプトから知らせたいことはこの接頭辞で書く。ファイル名は入れない
+- **ページの `console` は電話のログに届かない。** 届くのは注入スクリプトが `webkit.messageHandlers.consoleLog` に post したものだけで、`[canopy] ` で始まる本文は `.public`、それ以外は `.private`（実機のログでは `<private>`）で os_log に出る。注入スクリプトから知らせたいことはこの接頭辞で post する。ファイル名は入れない
 - **ヘッダーを隠すのは `LiveFirstConversation` だけ**（`hidesHeader`）。電話のナビバーが roster のタイトルを出しているため。Open on Mac の `MirrorLiveView` ではヘッダーがセッション名を出す唯一の場所なので隠さない
 
 ### Worker のデプロイが全 WebSocket を切る

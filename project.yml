@@ -30,7 +30,7 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: sh.saqoo.canopy-app
         INFOPLIST_KEY_CFBundleDisplayName: Canopy
         DEVELOPMENT_TEAM: VCFY2GFR89
-        MARKETING_VERSION: "3.7.3"
+        MARKETING_VERSION: "3.7.4"
         CURRENT_PROJECT_VERSION: "1"
         SWIFT_VERSION: "6.0"
         GENERATE_INFOPLIST_FILE: YES
@@ -51,6 +51,10 @@ targets:
         # its own.
         INFOPLIST_KEY_ITSAppUsesNonExemptEncryption: NO
         INFOPLIST_KEY_NSLocalNetworkUsageDescription: "Canopy connects directly to your Mac to show a live session."
+        # The live page's attach menu offers "Take Photo or Video"; without these iOS kills the app on that tap
+        # (the microphone one on switching to video). The page attaches photos only, not videos.
+        INFOPLIST_KEY_NSCameraUsageDescription: "Canopy uses the camera to attach a photo to a session."
+        INFOPLIST_KEY_NSMicrophoneUsageDescription: "The camera asks for the microphone when it switches to video. Canopy attaches photos only."
         # App Store validation rejects a bundle that declares no orientations
         # (error 90474) whenever TARGETED_DEVICE_FAMILY includes iPad, because
         # iPad multitasking needs all four. The generated Info.plist carries
@@ -100,7 +104,7 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: sh.saqoo.canopy-app.NotificationService
         DEVELOPMENT_TEAM: VCFY2GFR89
-        MARKETING_VERSION: "3.7.3"
+        MARKETING_VERSION: "3.7.4"
         CURRENT_PROJECT_VERSION: "1"
         SWIFT_VERSION: "6.0"
         INFOPLIST_FILE: Sources/CanopyMobileNotificationService/Info.plist

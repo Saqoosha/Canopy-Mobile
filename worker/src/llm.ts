@@ -70,9 +70,16 @@ export function plainBanner(choices: unknown, fullText: string, maxChars: number
   return safeSlice(questions.join(" · ").replace(/\s+/g, " ").trim(), maxChars);
 }
 
+const FENCE_LINE = /^\s*```.*$/gm;
+
 export function fallbackBanner(text: string, maxChars: number): string {
-  const stripped = stripMarkdown(text);
-  return safeSlice(stripped.length > 0 ? stripped : text, maxChars);
+  // A body cut before its closing fence leaves "```json" as text; drop the fence lines first.
+  const unpaired = (text.match(FENCE_LINE)?.length ?? 0) % 2 === 1;
+  const stripped = stripMarkdown(unpaired ? text.replace(FENCE_LINE, "") : text);
+  if (stripped.length > 0) return safeSlice(stripped, maxChars);
+  // Stripping deletes fenced blocks, so a body that is only code (a Write's JSON) comes out empty.
+  const unfenced = text.replace(FENCE_LINE, "").replace(/\s+/g, " ").trim();
+  return safeSlice(unfenced.length > 0 ? unfenced : text, maxChars);
 }
 
 export async function shortenWithLLM(env: LlmEnv, text: string, maxChars: number): Promise<string> {

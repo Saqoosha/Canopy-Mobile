@@ -70,11 +70,15 @@ describe("stripMarkdown", () => {
 });
 
 describe("fallbackBanner", () => {
-  // The reported lock-screen bug, one level down from `plainBanner`. Stripping
-  // empties the fenced JSON, so the RAW text is what gets cut — which is how
-  // "```json / { / "questions" : [" reached a phone.
-  it("falls back to the raw text when stripping empties it", () => {
-    expect(fallbackBanner(askJson, 20)).toBe(askJson.slice(0, 20));
+  // Stripping empties a body that is only a fenced block, and slicing the raw
+  // text put "```json / {" on the lock screen for a Write ask.
+  it("shows a fenced body's code without the fence when stripping empties it", () => {
+    expect(fallbackBanner(askJson, 100)).toBe('{ "questions" : [ { "question" : "Which database?" } ] }');
+    expect(fallbackBanner("```json\n{\n  \"a\": 1", 100)).toBe('{ "a": 1');
+  });
+
+  it("falls back to the raw text when even the code is empty", () => {
+    expect(fallbackBanner("```\n```", 100)).toBe("```\n```");
   });
 
   it("strips first, then caps by code point", () => {

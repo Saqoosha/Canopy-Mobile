@@ -2,10 +2,11 @@
 // calls — stripMarkdown, safeSlice, fallbackBanner), not imported: the two
 // Workers diverge by design, so the accepted cost is that these two copies
 // will drift. Diff against Pager before changing anything about the prompt
-// or the timeout. Two deliberate divergences from the Pager original: the
+// or the timeout. Three deliberate divergences from the Pager original: the
 // banner copy says "iPhone" rather than "Apple Watch" (this relay has no
-// watch target), and the two `console.log`/`console.error` calls that used
-// to include the raw input/output text have had those fields stripped — a
+// watch target), `fallbackBanner` unwraps code-only bodies, and the two
+// `console.log`/`console.error` calls that used to include the raw
+// input/output text have had those fields stripped — a
 // notification body is the user's conversation text and must never be
 // logged.
 
@@ -70,9 +71,34 @@ export function plainBanner(choices: unknown, fullText: string, maxChars: number
   return safeSlice(questions.join(" · ").replace(/\s+/g, " ").trim(), maxChars);
 }
 
+const FENCE_LINE = /^\s*```/;
+
+/** The code of a body that is one fenced block, closed or cut short, on one line; null otherwise. */
+function soleFencedBlock(text: string): string | null {
+  const lines = text.trim().split("\n");
+  if (!FENCE_LINE.test(lines[0])) return null;
+  const code = lines.slice(1);
+  if (code.length > 0 && FENCE_LINE.test(code[code.length - 1])) code.pop();
+  if (code.some((l) => FENCE_LINE.test(l))) return null;
+  return code.join(" ").replace(/\s+/g, " ").trim();
+}
+
 export function fallbackBanner(text: string, maxChars: number): string {
-  const stripped = stripMarkdown(text);
-  return safeSlice(stripped.length > 0 ? stripped : text, maxChars);
+  // stripMarkdown deletes fenced blocks, so a body that is only code (a Write's JSON) would come out empty.
+  const code = soleFencedBlock(text);
+  if (code) return safeSlice(code, maxChars);
+  let stripped = stripMarkdown(text);
+  // An unclosed fence survives as literal "```json": strip the prose before it, keep the code after it as is.
+  const lines = text.split("\n");
+  const open = lines.map((l) => FENCE_LINE.test(l)).lastIndexOf(true);
+  if (stripped.includes("```") && open >= 0) {
+    const tail = lines.slice(open + 1).join(" ").replace(/\s+/g, " ").trim();
+    stripped = `${stripMarkdown(lines.slice(0, open).join("\n"))} ${tail}`.trim();
+  }
+  if (stripped.length > 0) return safeSlice(stripped, maxChars);
+  // Several fenced blocks and nothing else: show their code without the fences.
+  const unfenced = lines.filter((l) => !FENCE_LINE.test(l)).join(" ").replace(/\s+/g, " ").trim();
+  return safeSlice(unfenced.length > 0 ? unfenced : text, maxChars);
 }
 
 export async function shortenWithLLM(env: LlmEnv, text: string, maxChars: number): Promise<string> {

@@ -337,7 +337,12 @@ struct MirrorWebView: UIViewRepresentable {
                     link?.send(body)
                 }
             case "consoleLog":
-                logger.notice("[js] \(String(describing: message.body), privacy: .private)")
+                // The app's own `[canopy]` reports carry only file names, types and sizes, so they stay readable on device.
+                if let text = message.body as? String, text.hasPrefix("[canopy] ") {
+                    logger.notice("[js] \(text, privacy: .public)")
+                } else {
+                    logger.notice("[js] \(String(describing: message.body), privacy: .private)")
+                }
             case "canopySignIn":
                 if message.frameInfo.isMainFrame, let text = message.body as? String,
                    let url = link?.signInPageToReopen(text) {
@@ -447,7 +452,7 @@ enum MirrorWebViewPool {
               const heic = f => /^image\\/hei[cf]/i.test(f.type) || /\\.hei[cf]$/i.test(f.name);
               const report = m => { try { window.webkit.messageHandlers.consoleLog.postMessage('[canopy] ' + m) } catch (x) {} };
               const jpeg = async f => {
-                const b = await createImageBitmap(f, { imageOrientation: 'from-image' });
+                const b = await createImageBitmap(f, { imageOrientation: 'from-image' }).catch(x => x instanceof TypeError ? createImageBitmap(f) : Promise.reject(x));
                 const k = Math.min(1, 2048 / Math.max(b.width, b.height));
                 const c = document.createElement('canvas');
                 c.width = Math.round(b.width * k); c.height = Math.round(b.height * k);

@@ -337,7 +337,7 @@ struct MirrorWebView: UIViewRepresentable {
                     link?.send(body)
                 }
             case "consoleLog":
-                // The app's own `[canopy]` reports carry only file names, types and sizes, so they stay readable on device.
+                // The app's own `[canopy]` reports carry only file types, sizes and WebKit's error text, never names.
                 if let text = message.body as? String, text.hasPrefix("[canopy] ") {
                     logger.notice("[js] \(text, privacy: .public)")
                 } else {
@@ -473,7 +473,7 @@ enum MirrorWebViewPool {
                   for (const f of i.files) {
                     if (heic(f)) {
                       try { d.items.add(await jpeg(f)); continue }
-                      catch (x) { report('HEIC to JPEG failed for ' + f.name + ' (' + f.type + ', ' + f.size + ' B): ' + (x && x.message || x)) }
+                      catch (x) { report('HEIC to JPEG failed (' + f.type + ', ' + f.size + ' B): ' + (x && x.message || x)) }
                     }
                     d.items.add(f);
                   }

@@ -143,7 +143,8 @@ struct LiveFirstConversation<Offline: View>: View {
                                   }
                                   return true
                               },
-                              connectingLabel: stallUntil == nil ? nil : MirrorStall.label)
+                              connectingLabel: stallUntil == nil ? nil : MirrorStall.label,
+                              hidesHeader: true)
             .id(attempt)
             .navigationTitle(title)
             .navigationBarTitleDisplayMode(.inline)

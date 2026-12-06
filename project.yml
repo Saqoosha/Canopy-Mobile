@@ -51,9 +51,10 @@ targets:
         # its own.
         INFOPLIST_KEY_ITSAppUsesNonExemptEncryption: NO
         INFOPLIST_KEY_NSLocalNetworkUsageDescription: "Canopy connects directly to your Mac to show a live session."
-        # The live page's attach menu offers "Take Photo or Video"; without these iOS kills the app on that tap.
-        INFOPLIST_KEY_NSCameraUsageDescription: "Canopy uses the camera to attach a photo or video to a session."
-        INFOPLIST_KEY_NSMicrophoneUsageDescription: "Canopy records sound when you attach a video to a session."
+        # The live page's attach menu offers "Take Photo or Video"; without these iOS kills the app on that tap
+        # (the microphone one on switching to video). The page attaches photos only, not videos.
+        INFOPLIST_KEY_NSCameraUsageDescription: "Canopy uses the camera to attach a photo to a session."
+        INFOPLIST_KEY_NSMicrophoneUsageDescription: "The camera asks for the microphone when it switches to video. Canopy attaches photos only."
         # App Store validation rejects a bundle that declares no orientations
         # (error 90474) whenever TARGETED_DEVICE_FAMILY includes iPad, because
         # iPad multitasking needs all four. The generated Info.plist carries

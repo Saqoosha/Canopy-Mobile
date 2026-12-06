@@ -440,9 +440,43 @@ enum MirrorWebViewPool {
         ))
         // The page attaches only JPEG, PNG, GIF and WebP images and drops anything else silently; a photo from
         // the iPhone library arrives as HEIC. Before the page sees the pick, HEIC files become JPEG (long edge 2048).
+        // A failure is reported through `consoleLog` and the pick goes through as it was.
         ucc.addUserScript(WKUserScript(
             source: """
-            (()=>{const heic=f=>/^image\\/hei[cf]/i.test(f.type)||/\\.hei[cf]$/i.test(f.name);const jpeg=async f=>{const b=await createImageBitmap(f);const k=Math.min(1,2048/Math.max(b.width,b.height));const c=document.createElement('canvas');c.width=Math.round(b.width*k);c.height=Math.round(b.height*k);c.getContext('2d').drawImage(b,0,0,c.width,c.height);const j=await new Promise((r,x)=>c.toBlob(v=>v?r(v):x(Error('toBlob')),'image/jpeg',0.9));return new File([j],f.name.replace(/\\.[^.]*$/,'')+'.jpg',{type:'image/jpeg'})};let again=false;addEventListener('change',async e=>{const i=e.target;if(again||!(i instanceof HTMLInputElement)||i.type!=='file'||![...(i.files||[])].some(heic))return;e.stopImmediatePropagation();const d=new DataTransfer();for(const f of i.files){if(heic(f)){try{d.items.add(await jpeg(f));continue}catch(x){console.error('[canopy] HEIC to JPEG failed',x)}}d.items.add(f)}i.files=d.files;again=true;try{i.dispatchEvent(new Event('change',{bubbles:true}))}finally{again=false}},true)})()
+            (() => {
+              const heic = f => /^image\\/hei[cf]/i.test(f.type) || /\\.hei[cf]$/i.test(f.name);
+              const report = m => { try { window.webkit.messageHandlers.consoleLog.postMessage('[canopy] ' + m) } catch (x) {} };
+              const jpeg = async f => {
+                const b = await createImageBitmap(f, { imageOrientation: 'from-image' });
+                const k = Math.min(1, 2048 / Math.max(b.width, b.height));
+                const c = document.createElement('canvas');
+                c.width = Math.round(b.width * k); c.height = Math.round(b.height * k);
+                try {
+                  c.getContext('2d').drawImage(b, 0, 0, c.width, c.height);
+                  const j = await new Promise((r, x) => c.toBlob(v => v ? r(v) : x(Error('toBlob returned null')), 'image/jpeg', 0.9));
+                  return new File([j], f.name.replace(/\\.[^.]*$/, '') + '.jpg', { type: 'image/jpeg' });
+                } finally { b.close(); c.width = c.height = 0 }
+              };
+              let again = false;
+              const pass = i => { again = true; try { i.dispatchEvent(new Event('change', { bubbles: true })) } finally { again = false } };
+              addEventListener('change', async e => {
+                const i = e.target;
+                if (again || !(i instanceof HTMLInputElement) || i.type !== 'file' || ![...(i.files || [])].some(heic)) return;
+                e.stopImmediatePropagation();
+                try {
+                  const d = new DataTransfer();
+                  for (const f of i.files) {
+                    if (heic(f)) {
+                      try { d.items.add(await jpeg(f)); continue }
+                      catch (x) { report('HEIC to JPEG failed for ' + f.name + ' (' + f.type + ', ' + f.size + ' B): ' + (x && x.message || x)) }
+                    }
+                    d.items.add(f);
+                  }
+                  i.files = d.files;
+                } catch (x) { report('HEIC conversion aborted, passing the pick through: ' + (x && x.message || x)) }
+                pass(i);
+              }, true);
+            })()
             """,
             injectionTime: .atDocumentEnd,
             forMainFrameOnly: true

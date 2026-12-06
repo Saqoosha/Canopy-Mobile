@@ -397,8 +397,10 @@ enum MirrorWebViewPool {
         // Matched by its data attribute: the class name carries a per-build hash.
         // Also at phone width: the composer sits 10px above the status bar instead of 16px. It is the
         // `inputContainer_` that follows `messageGradient_`; the other two `inputContainer_` classes are not offset.
+        // At every width, the page's own title row is collapsed as Canopy on the Mac does: the navigation bar
+        // already shows the title. Collapsed, not display:none, since dialogs anchor to its buttons' rects.
         ucc.addUserScript(WKUserScript(
-            source: "document.head.appendChild(Object.assign(document.createElement('style'),{textContent:'@media (max-width:600px){button[data-agents-dot]{display:none!important}[class*=messageGradient_]+[class*=inputContainer_]{bottom:10px!important}}'}))",
+            source: "document.head.appendChild(Object.assign(document.createElement('style'),{textContent:'@media (max-width:600px){button[data-agents-dot]{display:none!important}[class*=messageGradient_]+[class*=inputContainer_]{bottom:10px!important}}[class*=root_]>[class*=header_]:has([class*=titleGroup_]){height:0!important;min-height:0!important;padding:0!important;border:0!important;overflow:hidden!important}'}))",
             injectionTime: .atDocumentEnd,
             forMainFrameOnly: true
         ))

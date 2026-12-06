@@ -438,6 +438,15 @@ enum MirrorWebViewPool {
             injectionTime: .atDocumentEnd,
             forMainFrameOnly: true
         ))
+        // The page attaches only JPEG, PNG, GIF and WebP images and drops anything else silently; a photo from
+        // the iPhone library arrives as HEIC. Before the page sees the pick, HEIC files become JPEG (long edge 2048).
+        ucc.addUserScript(WKUserScript(
+            source: """
+            (()=>{const heic=f=>/^image\\/hei[cf]/i.test(f.type)||/\\.hei[cf]$/i.test(f.name);const jpeg=async f=>{const b=await createImageBitmap(f);const k=Math.min(1,2048/Math.max(b.width,b.height));const c=document.createElement('canvas');c.width=Math.round(b.width*k);c.height=Math.round(b.height*k);c.getContext('2d').drawImage(b,0,0,c.width,c.height);const j=await new Promise((r,x)=>c.toBlob(v=>v?r(v):x(Error('toBlob')),'image/jpeg',0.9));return new File([j],f.name.replace(/\\.[^.]*$/,'')+'.jpg',{type:'image/jpeg'})};let again=false;addEventListener('change',async e=>{const i=e.target;if(again||!(i instanceof HTMLInputElement)||i.type!=='file'||![...(i.files||[])].some(heic))return;e.stopImmediatePropagation();const d=new DataTransfer();for(const f of i.files){if(heic(f)){try{d.items.add(await jpeg(f));continue}catch(x){console.error('[canopy] HEIC to JPEG failed',x)}}d.items.add(f)}i.files=d.files;again=true;try{i.dispatchEvent(new Event('change',{bubbles:true}))}finally{again=false}},true)})()
+            """,
+            injectionTime: .atDocumentEnd,
+            forMainFrameOnly: true
+        ))
         // Used by `MirrorPageWebView` when the page leaves and re-enters the window: a scroll area
         // within 8 px of its bottom goes back to its bottom, any other to where it was. Re-applied when
         // those areas resize, for a second or until a touch. Also the status bar tap: the tallest

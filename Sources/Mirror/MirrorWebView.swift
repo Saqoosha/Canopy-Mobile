@@ -174,6 +174,8 @@ struct MirrorWebView: UIViewRepresentable {
     let page: MirrorPage
     /// Settings › Composer. Off turns the page's Return-sends into a newline.
     let sendWithReturn: Bool
+    /// Collapses the page's own title row, for screens whose navigation bar tracks the session's title.
+    var hidesHeader = false
 
     static let handlerNames = ["vscodeHost", "consoleLog", "canopyLink", "canopyInputWidth", "canopySignIn"]
 
@@ -213,6 +215,9 @@ struct MirrorWebView: UIViewRepresentable {
     })();
     """#
 
+    /// The rule in Canopy's canopy-overrides.css, which collapses the same row on the Mac.
+    static let hideHeaderScript = "document.head.appendChild(Object.assign(document.createElement('style'),{textContent:'[class*=root_]>[class*=header_]:has([class*=titleGroup_]){height:0!important;min-height:0!important;padding:0!important;border:0!important;overflow:hidden!important}'}))"
+
     func makeCoordinator() -> Coordinator {
         if let kept = page.coordinator { return kept }
         let coordinator = Coordinator(link: link)
@@ -231,6 +236,9 @@ struct MirrorWebView: UIViewRepresentable {
         ucc.addUserScript(WKUserScript(source: Self.sendWithReturnScript(sendWithReturn), injectionTime: .atDocumentStart, forMainFrameOnly: true))
         context.coordinator.sendWithReturn = sendWithReturn
         ucc.addUserScript(WKUserScript(source: Self.signInReopenScript, injectionTime: .atDocumentStart, forMainFrameOnly: true))
+        if hidesHeader {
+            ucc.addUserScript(WKUserScript(source: Self.hideHeaderScript, injectionTime: .atDocumentEnd, forMainFrameOnly: true))
+        }
         for script in attached.userScripts {
             ucc.addUserScript(WKUserScript(
                 source: script.source,

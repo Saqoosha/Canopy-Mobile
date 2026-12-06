@@ -113,6 +113,8 @@ struct MirrorLiveContent: View {
     var retryStall: ((MirrorStall.Failure) -> Bool)? = nil
     /// Replaces "Connecting to …" while the caller is retrying.
     var connectingLabel: String? = nil
+    /// Collapses the page's title row; for screens whose navigation bar shows the session's current title.
+    let hidesHeader: Bool
     /// Set when this screen parks its attach in `MirrorSessionCache` on close and takes a parked one on open.
     let cacheKey: MirrorSessionCache.Key?
 
@@ -126,8 +128,10 @@ struct MirrorLiveContent: View {
          onAttached: ((MirrorLink.Attached) -> Void)? = nil,
          retryDrop: ((_ restartAnnounced: Bool) -> Bool)? = nil,
          retryStall: ((MirrorStall.Failure) -> Bool)? = nil,
-         connectingLabel: String? = nil) {
+         connectingLabel: String? = nil,
+         hidesHeader: Bool = false) {
         self.target = target
+        self.hidesHeader = hidesHeader
         self.sessionId = sessionId
         self.open = open
         self.key = key
@@ -256,7 +260,8 @@ struct MirrorLiveContent: View {
         case .attached(let attached):
             // A model the cache closed is replaced in `.task`; drawing it first would spend a webview on a dead link.
             if let link = model.link, !model.isClosed {
-                MirrorWebView(link: link, attached: attached, page: model.page, sendWithReturn: sendWithReturn)
+                MirrorWebView(link: link, attached: attached, page: model.page, sendWithReturn: sendWithReturn,
+                              hidesHeader: hidesHeader)
             }
         case .failed(let reason):
             ContentUnavailableView("Can't open live session", systemImage: "wifi.exclamationmark", description: Text(reason))

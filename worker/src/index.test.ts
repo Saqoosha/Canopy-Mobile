@@ -488,8 +488,6 @@ describe("AskUserQuestion form", () => {
 });
 
 describe("plainBanner", () => {
-  // The reported bug: stripMarkdown empties a fenced block, so fallbackBanner
-  // falls back to slicing the raw JSON.
   const askJson = '```json\n{\n  "questions" : [\n    { "question" : "Which database?" }\n  ]\n}\n```';
 
   it("banners an ask by its questions", () => {

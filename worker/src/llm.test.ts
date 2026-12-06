@@ -25,11 +25,7 @@ function answerWith(body: unknown, init?: ResponseInit) {
 const said = (text: string) => ({ type: "message", content: [{ type: "text", text }] });
 
 describe("stripMarkdown", () => {
-  // The mechanism behind the reported lock-screen bug, and the reason the fix
-  // for it went into `plainBanner` rather than here: a fenced block is
-  // DELETED, so `fallbackBanner` finds an empty string and slices the raw
-  // text instead. Someone teaching this to preserve fence contents would
-  // change that banner without ever opening the file the banner lives in.
+  // A fenced block is DELETED; `fallbackBanner` relies on that and unwraps a code-only body itself.
   it("deletes a fenced block rather than unwrapping it", () => {
     expect(stripMarkdown(askJson)).toBe("");
     expect(stripMarkdown("before\n```\ncode\n```\nafter")).toBe("before after");
@@ -75,6 +71,17 @@ describe("fallbackBanner", () => {
   it("shows a fenced body's code without the fence when stripping empties it", () => {
     expect(fallbackBanner(askJson, 100)).toBe('{ "questions" : [ { "question" : "Which database?" } ] }');
     expect(fallbackBanner("```json\n{\n  \"a\": 1", 100)).toBe('{ "a": 1');
+    expect(fallbackBanner('```json\n{ "globs": ["*.log", "*.tmp"]', 100)).toBe('{ "globs": ["*.log", "*.tmp"]');
+    expect(fallbackBanner('```json\n{"content":"```bash\\nnpm i\\n```"}\n```', 100)).toBe(
+      '{"content":"```bash\\nnpm i\\n```"}',
+    );
+  });
+
+  it("strips prose around a fenced block, and an unclosed fence's marker", () => {
+    expect(fallbackBanner("Run:\n```ls -la```\nthen\n```bash\nx\n```", 100)).toBe("Run: then");
+    expect(fallbackBanner("**Plan**\n```json\n{", 100)).toBe("Plan {");
+    expect(fallbackBanner("Intro\n```\nrm *.log\n```\nthen\n```sh\nrm *.tmp", 100)).toBe("Intro then rm *.tmp");
+    expect(fallbackBanner("```a```\n```json\n{\n \"x\": 1", 100)).toBe('{ "x": 1');
   });
 
   it("falls back to the raw text when even the code is empty", () => {

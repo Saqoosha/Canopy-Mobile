@@ -417,6 +417,19 @@ enum MirrorWebViewPool {
             injectionTime: .atDocumentStart,
             forMainFrameOnly: true
         ))
+        // The on-screen keyboard has no Tab, so the page's "Tab" pill next to a prompt suggestion
+        // becomes the key: tapping it sends the composer the Tab keydown the page accepts the
+        // suggestion on. The pill sits in a `pointer-events:none` overlay, so it opts back in.
+        // pointerdown is cancelled so an open keyboard keeps its focus; no focus is taken otherwise.
+        ucc.addUserScript(WKUserScript(
+            source: """
+            document.head.appendChild(Object.assign(document.createElement('style'),{textContent:'[data-suggestion] kbd{pointer-events:auto;cursor:pointer}'}));
+            for(const t of ['pointerdown','mousedown'])addEventListener(t,e=>{if(e.target.closest?.('[data-suggestion] kbd'))e.preventDefault()},true);
+            addEventListener('click',e=>{const k=e.target.closest?.('[data-suggestion] kbd');if(!k)return;const c=k.closest('[data-suggestion]').parentElement?.parentElement?.querySelector('[contenteditable]');if(!c)return;e.preventDefault();e.stopPropagation();c.dispatchEvent(new KeyboardEvent('keydown',{key:'Tab',code:'Tab',keyCode:9,bubbles:true,cancelable:true}))},true)
+            """,
+            injectionTime: .atDocumentEnd,
+            forMainFrameOnly: true
+        ))
         // Used by `MirrorPageWebView` when the page leaves and re-enters the window: a scroll area
         // within 8 px of its bottom goes back to its bottom, any other to where it was. Re-applied when
         // those areas resize, for a second or until a touch. Also the status bar tap: the tallest

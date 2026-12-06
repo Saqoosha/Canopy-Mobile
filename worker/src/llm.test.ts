@@ -82,6 +82,8 @@ describe("fallbackBanner", () => {
     expect(fallbackBanner("**Plan**\n```json\n{", 100)).toBe("Plan {");
     expect(fallbackBanner("Intro\n```\nrm *.log\n```\nthen\n```sh\nrm *.tmp", 100)).toBe("Intro then rm *.tmp");
     expect(fallbackBanner("```a```\n```json\n{\n \"x\": 1", 100)).toBe('{ "x": 1');
+    expect(fallbackBanner('```json\n{"a":1}\n```\n```json\n{"b":2}\n```', 100)).toBe('{"a":1} {"b":2}');
+    expect(fallbackBanner("Line1 **bold**\nuse ``` here", 100)).toBe("Line1 bold use ``` here");
   });
 
   it("falls back to the raw text when even the code is empty", () => {

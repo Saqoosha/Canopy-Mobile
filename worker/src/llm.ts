@@ -4,8 +4,9 @@
 // will drift. Diff against Pager before changing anything about the prompt
 // or the timeout. Three deliberate divergences from the Pager original: the
 // banner copy says "iPhone" rather than "Apple Watch" (this relay has no
-// watch target), `fallbackBanner` shows a code-only body's code, and the two `console.log`/`console.error` calls that used
-// to include the raw input/output text have had those fields stripped — a
+// watch target), `fallbackBanner` unwraps code-only bodies, and the two
+// `console.log`/`console.error` calls that used to include the raw
+// input/output text have had those fields stripped — a
 // notification body is the user's conversation text and must never be
 // logged.
 
@@ -88,13 +89,16 @@ export function fallbackBanner(text: string, maxChars: number): string {
   if (code) return safeSlice(code, maxChars);
   let stripped = stripMarkdown(text);
   // An unclosed fence survives as literal "```json": strip the prose before it, keep the code after it as is.
-  if (stripped.includes("```")) {
-    const lines = text.split("\n");
-    const open = lines.map((l) => FENCE_LINE.test(l)).lastIndexOf(true);
+  const lines = text.split("\n");
+  const open = lines.map((l) => FENCE_LINE.test(l)).lastIndexOf(true);
+  if (stripped.includes("```") && open >= 0) {
     const tail = lines.slice(open + 1).join(" ").replace(/\s+/g, " ").trim();
     stripped = `${stripMarkdown(lines.slice(0, open).join("\n"))} ${tail}`.trim();
   }
-  return safeSlice(stripped.length > 0 ? stripped : text, maxChars);
+  if (stripped.length > 0) return safeSlice(stripped, maxChars);
+  // Several fenced blocks and nothing else: show their code without the fences.
+  const unfenced = lines.filter((l) => !FENCE_LINE.test(l)).join(" ").replace(/\s+/g, " ").trim();
+  return safeSlice(unfenced.length > 0 ? unfenced : text, maxChars);
 }
 
 export async function shortenWithLLM(env: LlmEnv, text: string, maxChars: number): Promise<string> {

@@ -219,6 +219,16 @@ R=$(osascript -e 'tell application "System Events" to tell process "iPhone Mirro
 
 **対策**: `MirrorLink.stalledBeforeAttach`（TCP は Mac に繋がった、そのあとネットワーク由来で失敗した、attach への応答は来ていない）のときだけ、`LiveFirstConversation` が自動で再 attach する。再試行が始まったあとは、TCP が繋がらなかった回も続行する（Tailscale が経路を張り直している最中にあたる）。`MirrorStall.budget`（90 秒）は最初の失敗から数えるので、タップから諦めるまでは最大で約 2 分（1 回の試行は接続待ち 10 秒 + 応答待ち 10 秒で最長 20 秒、それが最初と最後に付く）。再試行の判断は `[stall]` の NSLog に出る。TCP が繋がらない失敗（Mac がスリープ中、tailnet にいない）は対象外で、今までどおり約 10 秒でオフライン表示に落ちる —— 1 分で治る種類の障害ではないため。バックグラウンド中に落ちたものも対象外で、既存の `BackgroundReturn` が前面復帰時に繋ぎ直す。Mac が拒否したもの（`attach_error`）と、attach 後の切断も対象外。後者には既存の `BackgroundReturn` がある。**Open on Mac の `MirrorLiveView` は対象外**: 最初の attach は `open: .new` で、今回の形では Mac がセッションを開始済みなので、繰り返すと Mac にセッションが二重にできうる。
 
+### ライブ画面に注入する JS が当てにしているページの形
+
+`MirrorWebView` の user script は extension のページの中身に依存する。クラス名はハッシュ付きなので前方一致（`[class*=header_]`）で引く。
+
+- **入力欄は `contenteditable="plaintext-only"`**。`[contenteditable=true]` では見つからない。`[contenteditable]` で引く。提案の Tab ピルは `[data-suggestion] kbd` で、タップで入力欄に Tab の keydown を送る（iOS のキーボードに Tab が無いため）
+- **ページの添付は MIME で選別し、扱えないものを黙って捨てる。** 受けるのは `image/jpeg|png|gif|webp`、PDF、テキストだけ。写真ライブラリの写真は HEIC で届き、何も起きないように見えた。capture フェーズの `change` で HEIC を JPEG（長辺 2048）に置き換えてから、ページに `change` を流し直す
+- **カメラは `NSCameraUsageDescription` が無いと、Take Photo or Video を押した瞬間にアプリが落ちる。** ビデオに切り替えるとマイクも要るので `NSMicrophoneUsageDescription` も `project.yml` に入れてある。録画した動画は、ページが受けないので黙って落ちる（直していない）
+- **ページの `console` は電話のログに届かない。** 届くのは注入スクリプトが `webkit.messageHandlers.consoleLog` に post したものだけで、`[canopy] ` で始まる本文は `.public`、それ以外は `.private`（実機のログでは `<private>`）で os_log に出る。注入スクリプトから知らせたいことはこの接頭辞で post する。ファイル名は入れない
+- **ヘッダーを隠すのは `LiveFirstConversation` だけ**（`hidesHeader`）。電話のナビバーが roster のタイトルを出しているため。Open on Mac の `MirrorLiveView` ではヘッダーがセッション名を出す唯一の場所なので隠さない
+
 ### Worker のデプロイが全 WebSocket を切る
 
 DO が再起動するので publisher も watcher も落ちる。Canopy 側は ping 駆動で復帰する（数十秒）。**デプロイ直後にストリームが死んで見えても、それは復帰待ち。**
@@ -256,6 +266,8 @@ DO が再起動するので publisher も watcher も落ちる。Canopy 側は p
 **修正**: `NSLog`。os_log の default レベルに乗るのでディスクに残り、`log stream` でも sysdiagnose でも読める。`Sources/` のアプリ側は全部 `NSLog` に統一済み。
 
 補間ではなく `%@` + 引数で書く。`NSLog` の第一引数は printf format string なので、値に `%` が入ると仕様子として読まれる。
+
+**Developer Mode が切れていても（devicectl で `connected (no DDI)`）syslog は読める。** `pymobiledevice3 syslog live --udid 00008150-001C65CC1E40401C > <file>` が Wi-Fi 経由で全プロセスのログを流す（10 分で約 42 万行。`CanopyMobile{WebKit}` などで絞る）。`idevicesyslog -n` は何も出さなかった。
 
 ### Darwin 通知は自プロセスにも返る。でも依存してはいけない
 
@@ -330,7 +342,7 @@ plutil -p <app>/Info.plist | grep -E "CFBundleIconName|CFBundleDisplayName|NSExt
 
 ### アイコンを実機で検証するときの落とし穴
 
-**ファイルの有無で判定しない。** 増分ビルドは古い成果物を消さないので、`AppIcon60x60@2x.png` があってもそれは前のビルドの残骸でありうる。実際それで「アイコンは入っている」と誤判定した。`Info.plist` のキーを見る。
+**ファイルの有無で判定しない**（上の `.xcodeproj` の節）。
 
 `Contents.json` は **1024 の `universal` 1 枚が正**（`docs/app-icon.md`）。20/29/40/60pt を宣言して同じ 1024 PNG を指すと、actool は寸法不一致で**全レンディションを拒否し、アイコンが 1 枚も出なくなる**。警告は出るがビルドは成功する。iOS には Android の small icon に相当する通知専用アセットが無く、通知はホーム画面と同じアイコンを引くので、**カタログに足すものは無い**。
 
@@ -413,19 +425,11 @@ plutil -p <app>/Info.plist | grep -E "CFBundleIconName|CFBundleDisplayName|NSExt
 実測（S を上限に張り付かせ、S の 1 append につき新規セッション 5 本）: `marks=200 / S のマーク=無し / evictedThrough=0`。**`main` でも同じ値**なのでこの PR が入れたものではなく、`ORDER BY through DESC` そのものの性質。直すなら「`session` にまだ居るセッションを優先する」順序が要る。
 ### `cd X && ...` が失敗すると、後続の編集が丸ごと落ちる（しかもコミットは通る）
 
-**症状**: コメントを直したコミットを積んだのに、実際のファイルは元のまま。コミットメッセージだけが「直した」と主張している。あとのレビューで、ドキュメントとコードが矛盾していると指摘されて発覚。
-
-**原因**: `cd worker && python3 - <<PY ... PY` の `cd` が失敗した（シェルの cwd がすでに `worker/`）。`&&` チェーンなので **python が 1 行も走らない**。直後の `npx vitest` は別行だったので緑を返し、こちらは成功だと思い込んだ。
-
-**修正**: ファイルを触るスクリプトは **絶対パスで書き、`cd` に依存しない**。編集は `assert old in s` を必ず入れて、置換対象が見つからなければ落とす。このセッションではそれで 2 回目以降を捕まえた。
+`cd worker && python3 - <<PY` の `cd` が失敗すると（cwd がすでに `worker/`）、`&&` の後ろの python が 1 行も走らない。別行の `npx vitest` は緑を返すので、「直した」というコミットだけが積まれる。ファイルを触るスクリプトは絶対パスで書き、置換には `assert old in s` を入れる。
 
 ### レビューのサブエージェントが共有ワーキングツリーを汚す
 
-**症状**: `git status` に身に覚えのない `machine.ts` の変更。中身は `noteEviction(sessionId, cutoff + 1)` — ミューテーションテストの残骸。ほかに `zz-review-probe.test.ts` のような未追跡ファイルが `worker/src/` に残り、**`.scratch` が付いていないので vitest の glob に拾われてテスト数の床を壊しかける**。
-
-**原因**: レビュー用サブエージェントが本体のツリーで直接ミューテーションを走らせ、戻し忘れた。並列で 8 本走らせていたので、誰の仕業か特定に手間がかかる。
-
-**修正**: レビューの brief に **「リポジトリ配下を一切変更するな。scratch ディレクトリにコピーして、終わったら消せ」** を明記する。それでも commit 前に `git status` と `ls worker/src/` を必ず見る。
+レビュー用のサブエージェントがリポジトリの中で実験して、後始末をしない。踏んだ形は 2 つある。ミューテーションの残骸が `machine.ts` に残る。未追跡の `zz-review-probe.test.ts` が vitest の glob に拾われる。さらに、リポジトリ直下に空の `.git` だけ入った `outer/` が残った（`/code-review` が「git リポジトリの中の workspace」を試した時刻と一致）。brief には「リポジトリ配下を変更するな、scratch で試して消せ」と書く。それでも commit の前と後始末の前に `git status` を見る。
 
 ### vitest が 1Password のロックで空振りする
 
@@ -491,6 +495,7 @@ append と wake の数字は `machine.test.ts` の 2 本のコスト上限テス
 
 ## 残タスク
 
+- **カメラで撮った写真が、許可を出した直後の 1 回だけ添付されなかった**（3.7.4、2026-12-06）。2 回目は届き、その回の syslog には WebContent の終了もページの再読み込みも無かった。原因は未確認で、初回の許可ダイアログが関係しているという推測しかない。失敗したのは最初の 1 枚なので、あとからログを回しても拾えない。確かめるなら、設定でアプリのカメラ許可を外し、先に `pymobiledevice3 syslog live` を回してから最初の 1 枚を撮る
 - **`trimEvictionMarks` の `through` 順（上記の節）。** 生きているセッションのマークが短命セッション 200 本に負けて消え、`evictedThrough` が 0 に戻る。`main` から続く既存の穴で、rows_read の修正では触っていない。直すなら `session` にまだ居るセッションを優先する順序
 - **索引ドリフトの取りこぼし 1 件。** `MAX` 比較は「索引無しの書き込みが次の wake の時点でまだ最新」に依存する。`appendEvent` 以外の書き込み経路（bulk import、管理用の修復）を足すと成立しなくなり、安く厳密に検出する手は無い（`event` に居て `session` に居ないセッションを探すのはスキャン）
 - **No folder のパスの複製は、古い Mac 向けにだけ残っている**（`docs/open-on-mac-create-folder.md`）。`noFolder` を返す Canopy が全 Mac に行き渡ったら、`RemoteFolder.noFolderPath(home:)` とホームを一覧する往復を消せる

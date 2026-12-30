@@ -1,42 +1,57 @@
 import Foundation
 import WebKit
+import os
+
+private let logger = Logger(subsystem: "sh.saqoo.canopy-app", category: "MirrorReadingPosition")
 
 /// Where the reader is in a conversation, carried from a page to the one that replaces it.
 ///
 /// A page the Mac cannot resume is rebuilt, and a new page opens at its bottom. Rows carry the transcript's own ids,
-/// so the row at the top of the screen can be found again in the new page.
+/// so a row on screen can be found again in the new page.
 struct MirrorReadingPosition {
-    /// The rows around the reader, best first, as the page described them. More than one, since a row can be missing
-    /// from the new page.
+    /// Every row of the old page, nearest to the reader first, as the page described them.
     fileprivate let rows: [[String: Any]]
 
     /// Nil at the bottom, where a new page opens anyway, and for a page that cannot answer.
     @MainActor
     init?(of webView: WKWebView) async {
-        guard let rows = try? await webView.evaluateJavaScript("window.__canopyReadingPosition?.() ?? null") as? [[String: Any]],
-              !rows.isEmpty else { return nil }
-        self.rows = rows
+        do {
+            let answer = try await webView.evaluateJavaScript("window.__canopyReadingPosition?.() ?? null")
+            guard let rows = answer as? [[String: Any]], !rows.isEmpty else { return nil }
+            self.rows = rows
+        } catch {
+            logger.error("could not read the old page's position: \(error.localizedDescription, privacy: .public)")
+            return nil
+        }
     }
 
     /// Scrolls `webView` to the same place, and returns once it has drawn there. The timer is for a page that is not
     /// on screen (the phone was just locked), where WebKit runs no animation frames.
     @MainActor
     func restore(in webView: WKWebView) async {
-        _ = try? await webView.callAsyncJavaScript(
-            """
-            window.__canopyKeepReading?.(rows);
-            await new Promise(r => { requestAnimationFrame(() => requestAnimationFrame(r)); setTimeout(r, 300) });
-            """,
-            arguments: ["rows": rows], in: nil, contentWorld: .page)
+        do {
+            let found = try await webView.callAsyncJavaScript(
+                """
+                const found = window.__canopyKeepReading?.(rows) ?? false;
+                await new Promise(r => { requestAnimationFrame(() => requestAnimationFrame(r)); setTimeout(r, 300) });
+                return found;
+                """,
+                arguments: ["rows": rows], in: nil, contentWorld: .page) as? Bool
+            if found != true { logger.notice("the new page has no row of the old one; it opens at its bottom") }
+        } catch {
+            logger.error("could not restore the reading position: \(error.localizedDescription, privacy: .public)")
+        }
     }
 
-    /// A new page follows its bottom until the reader scrolls away, and it takes that from a wheel or touch event, not
-    /// from the scroll itself; so does the Mac's own script, which otherwise puts the page back at the bottom.
-    ///
     /// The first row that starts on screen is the best one: a row cut off by the top edge can still grow in the new
-    /// page, which would leave the text below it off by that much.
+    /// page, which would leave the text below it off by that much. After it come the rows below, then those above.
+    /// A reader older than the turns the Mac replays is placed by a row far below, which leads to the new page's top.
     ///
-    /// A row the new page lacks is older than the turns the Mac replays, so the nearest place is the new page's top.
+    /// The new page's rows start short and grow for seconds on a slow link, some of them on screen above the reader's
+    /// row, where WebKit's own correction does not help. So the row is put back on each growth until the reader acts.
+    ///
+    /// Sends a wheel event before scrolling: without input the Mac's `ScrollPreserveScript` puts the page back at its
+    /// bottom, and the extension ignores a scroll that comes with a height change.
     static let script = """
     (() => {
       const rows = () => [...document.querySelectorAll('[data-transcript-message]')];
@@ -45,21 +60,34 @@ struct MirrorReadingPosition {
       window.__canopyReadingPosition = () => {
         const s = scroller();
         if (!s || s.scrollHeight - s.scrollTop - s.clientHeight < 50) return null;
-        const near = rows().filter(r => (r.dataset.rowId || r.dataset.bookmarkUuid) && top(r, s) + r.offsetHeight > 8).slice(0, 8);
-        const first = near.findIndex(r => top(r, s) >= 0 && top(r, s) < s.clientHeight);
-        return [...near.slice(Math.max(first, 0)), ...near.slice(0, Math.max(first, 0))]
-          .map(r => ({ id: r.dataset.rowId ?? '', uuid: r.dataset.bookmarkUuid ?? '', top: top(r, s) }));
+        const all = rows().filter(r => r.dataset.rowId || r.dataset.bookmarkUuid)
+          .map(r => ({ id: r.dataset.rowId ?? '', uuid: r.dataset.bookmarkUuid ?? '', top: top(r, s), height: r.offsetHeight }));
+        let first = all.findIndex(r => r.top >= 0 && r.top < s.clientHeight);
+        if (first < 0) first = Math.max(all.findIndex(r => r.top + r.height > 0), 0);
+        return [...all.slice(first), ...all.slice(0, first).reverse()];
       };
       window.__canopyKeepReading = marks => {
         const s = scroller();
-        if (!s) return;
-        const all = rows();
-        s.dispatchEvent(new WheelEvent('wheel', { deltaY: -200, bubbles: true }));
-        for (const m of marks) {
-          const r = all.find(r => (m.id && r.dataset.rowId === m.id) || (m.uuid && r.dataset.bookmarkUuid === m.uuid));
-          if (r) { s.scrollTop += top(r, s) - m.top; return }
+        if (!s) return false;
+        const byId = new Map(), byUuid = new Map();
+        for (const r of rows()) {
+          if (!byId.has(r.dataset.rowId)) byId.set(r.dataset.rowId, r);
+          if (!byUuid.has(r.dataset.bookmarkUuid)) byUuid.set(r.dataset.bookmarkUuid, r);
         }
-        s.scrollTop = 0;
+        for (const m of marks) {
+          const r = (m.id && byId.get(m.id)) || (m.uuid && byUuid.get(m.uuid));
+          if (!r) continue;
+          s.dispatchEvent(new WheelEvent('wheel', { deltaY: -200, bubbles: true }));
+          const place = () => { if (r.isConnected) s.scrollTop += top(r, s) - m.top };
+          place();
+          const growth = new ResizeObserver(place), acts = ['touchstart', 'wheel', 'keydown'];
+          for (const c of s.children) growth.observe(c);
+          const end = () => { growth.disconnect(); acts.forEach(t => removeEventListener(t, end, true)) };
+          acts.forEach(t => addEventListener(t, end, { capture: true, passive: true }));
+          setTimeout(end, 30000);
+          return true;
+        }
+        return false;
       };
     })()
     """

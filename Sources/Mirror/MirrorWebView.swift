@@ -83,8 +83,8 @@ final class MirrorPage {
 
     /// Unhooks the page like `close` but hands back its webview, still showing the last conversation it drew.
     func retire() -> RetiredMirrorPage? {
-        // Its link counted these as delivered, but what the page asks for on getting them now goes nowhere.
-        let wasHolding = coordinator?.hold.isEmpty == false
+        // Held frames reach the page only now, and what it asks for in reply is lost, so it cannot be resumed.
+        let wasHolding = coordinator?.hold.holdsFrames == true
         coordinator?.hold.release()
         // Frames still queued, or a reload since it loaded, mean the page does not hold what its link counted.
         let intact = coordinator.map { $0.pageIsReady && $0.queued.isEmpty && !$0.reloaded && !wasHolding } ?? false
@@ -123,23 +123,49 @@ final class MirrorPage {
         self.proxy = proxy
     }
 
-    /// Waits until the conversation is drawn and stops growing: two equal heights 150 ms apart, or 3 s of growth.
-    /// Gives up after `limit` with no row drawn; on a slow link the first rows come seconds after the transcript.
-    func waitUntilDrawn(limit: Duration) async {
-        let start = ContinuousClock.now
+    /// Waits until this page can be shown in place of the one covering it; see `waitUntilDrawn(_:)`.
+    func waitUntilDrawn() async {
+        // The webview is made once the attached phase is drawn, a moment after the attach is reported.
+        while webView == nil {
+            try? await Task.sleep(for: .milliseconds(50))
+            if Task.isCancelled { return }
+        }
+        if let webView { await Self.waitUntilDrawn(webView) }
+    }
+
+    /// Returns once the conversation is drawn and stops growing (two equal heights 150 ms apart, or 3 s of growth), or
+    /// once the page has shown something else for `patience`: an empty conversation, a sign-in step. A page still
+    /// loading is waited for as long as it takes; uncovering it early shows a blank screen on a slow link.
+    static func waitUntilDrawn(_ webView: WKWebView, patience: Duration = .seconds(5)) async {
         var last = 0
         var growing = 0
-        while growing < 20, ContinuousClock.now - start < limit {
+        var settledSince: ContinuousClock.Instant?
+        while growing < 20 {
             try? await Task.sleep(for: .milliseconds(150))
-            guard !Task.isCancelled, let webView, let height = try? await webView.evaluateJavaScript(
-                "document.querySelector('[data-transcript-message]') ? window.__canopyConversationHeight?.() ?? 0 : 0") as? Int
-            else { return }
-            guard height > 0 else { continue }
-            if height == last { return }
-            last = height
-            growing += 1
+            if Task.isCancelled { return }
+            // An error is a page being replaced (a web content crash reloads it), so it counts as loading.
+            switch (try? await webView.evaluateJavaScript(pageState)) as? Int ?? 0 {
+            case 0:
+                settledSince = nil
+            case ..<0:
+                let since = settledSince ?? ContinuousClock.now
+                settledSince = since
+                if ContinuousClock.now - since >= patience { return }
+            case let height:
+                if height == last { return }
+                last = height
+                growing += 1
+            }
         }
     }
+
+    /// The conversation's height once a row is drawn, 0 while the page loads, -1 when it shows something else.
+    private static let pageState = """
+    (() => {
+      if (document.querySelector('[data-transcript-message]')) return window.__canopyConversationHeight?.() ?? 1;
+      return document.querySelector('[class*=loadingState_]') || !document.getElementById('root')?.childElementCount ? 0 : -1;
+    })()
+    """
 
     /// Puts this page where the reader was in `stale`, the page it is about to replace.
     func takeReadingPosition(from stale: RetiredMirrorPage) async {
@@ -158,7 +184,7 @@ struct RetiredMirrorPage {
     /// Where its link left it, set by its model; read through `resumePoint`.
     var linkPoint: MirrorResumePoint? = nil
 
-    fileprivate init(webView: WKWebView, handler: MirrorAssetSchemeHandler?, proxy: WeakMessageProxy?, intact: Bool) {
+    init(webView: WKWebView, handler: MirrorAssetSchemeHandler?, proxy: WeakMessageProxy?, intact: Bool) {
         self.webView = webView
         self.handler = handler
         self.proxy = proxy
@@ -288,7 +314,7 @@ struct MirrorWebView: UIViewRepresentable {
     }
 
     /// Routes `link`'s frames into the page.
-    fileprivate static func connect(_ link: MirrorLink, to webView: WKWebView, coordinator: Coordinator) {
+    static func connect(_ link: MirrorLink, to webView: WKWebView, coordinator: Coordinator) {
         link.onFrame = { [weak webView, weak coordinator] line in
             // The page cannot receive a postMessage until its own scripts run; frames that
             // arrive first wait for didFinish. Weak, or the coordinator's own `deliver`
@@ -299,7 +325,7 @@ struct MirrorWebView: UIViewRepresentable {
                 return
             }
             if coordinator.hold.isScrolling, MirrorScrollHold.canWait(frame: line) {
-                coordinator.hold.run { post(line, to: webView) }
+                coordinator.hold.run(isFrame: true) { post(line, to: webView) }
             } else {
                 post(line, to: webView)
             }
@@ -341,7 +367,8 @@ struct MirrorWebView: UIViewRepresentable {
 
         func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
             // A reload after a web content crash starts an empty page again; frames must wait for it too.
-            if pageIsReady { reloaded = true }
+            // The old document's scroll went with it.
+            if pageIsReady { reloaded = true; hold.release() }
             pageIsReady = false
         }
 
@@ -526,10 +553,11 @@ enum MirrorWebViewPool {
         // Used by `MirrorPageWebView` when the page leaves and re-enters the window: a scroll area
         // within 8 px of its bottom goes back to its bottom, any other to where it was. Re-applied when
         // those areas resize, for a second or until a touch. Also the status bar tap: the tallest
-        // scroll area (currently the conversation) goes to its top.
+        // scroll area (currently the conversation) goes to its top. The wheel event marks it as the user's scroll;
+        // see `MirrorReadingPosition.script`.
         ucc.addUserScript(WKUserScript(
             source: """
-            (()=>{let saved=[];window.__canopySaveScroll=()=>{saved=[...document.querySelectorAll('*')].filter(e=>e.scrollHeight>e.clientHeight+1&&/auto|scroll/.test(getComputedStyle(e).overflowY)).map(e=>({e,top:e.scrollTop,bottom:e.scrollHeight-e.scrollTop-e.clientHeight<8}))};window.__canopyRestoreScroll=()=>{const live=saved.filter(s=>s.e.isConnected);const apply=()=>live.forEach(s=>{s.e.scrollTop=s.bottom?s.e.scrollHeight:s.top});apply();const ro=new ResizeObserver(apply);live.forEach(s=>ro.observe(s.e));const stop=()=>{ro.disconnect();clearTimeout(t);removeEventListener('touchstart',stop,true)};const t=setTimeout(stop,1000);addEventListener('touchstart',stop,true)};window.__canopyScrollToTop=()=>{conversation()?.scrollTo({top:0,behavior:'smooth'})};window.__canopyConversationHeight=()=>conversation()?.scrollHeight??document.body.scrollHeight;function conversation(){return [...document.querySelectorAll('*')].filter(e=>e.scrollHeight>e.clientHeight+1&&/auto|scroll/.test(getComputedStyle(e).overflowY)).sort((a,b)=>b.clientHeight-a.clientHeight)[0]}})()
+            (()=>{let saved=[];window.__canopySaveScroll=()=>{saved=[...document.querySelectorAll('*')].filter(e=>e.scrollHeight>e.clientHeight+1&&/auto|scroll/.test(getComputedStyle(e).overflowY)).map(e=>({e,top:e.scrollTop,bottom:e.scrollHeight-e.scrollTop-e.clientHeight<8}))};window.__canopyRestoreScroll=()=>{const live=saved.filter(s=>s.e.isConnected);const apply=()=>live.forEach(s=>{s.e.scrollTop=s.bottom?s.e.scrollHeight:s.top});apply();const ro=new ResizeObserver(apply);live.forEach(s=>ro.observe(s.e));const stop=()=>{ro.disconnect();clearTimeout(t);removeEventListener('touchstart',stop,true)};const t=setTimeout(stop,1000);addEventListener('touchstart',stop,true)};window.__canopyScrollToTop=()=>{const c=conversation();c?.dispatchEvent(new WheelEvent('wheel',{deltaY:-200,bubbles:true}));c?.scrollTo({top:0,behavior:'smooth'})};window.__canopyConversationHeight=()=>conversation()?.scrollHeight??document.body.scrollHeight;function conversation(){return [...document.querySelectorAll('*')].filter(e=>e.scrollHeight>e.clientHeight+1&&/auto|scroll/.test(getComputedStyle(e).overflowY)).sort((a,b)=>b.clientHeight-a.clientHeight)[0]}})()
             """,
             injectionTime: .atDocumentEnd,
             forMainFrameOnly: true

@@ -223,14 +223,25 @@ R=$(osascript -e 'tell application "System Events" to tell process "iPhone Mirro
 
 **症状**: 回線が遅いと、ログを読んでいる途中で画面の位置が変わる。飛び方は 2 つある。
 
-1. **ページの作り直しで末尾に戻る。** Mac が resume を断ると（または電話が `since` を送れないと）、ページはゼロから作り直され、新しいページは末尾で開く。古いページは新しいページが描けるまで「Updating…」付きで上に載っている。**直し方**: 外す直前に `MirrorReadingPosition` が、画面の中で始まる最初の行の `data-row-id` / `data-bookmark-uuid` と位置を読み、新しいページで同じ行を同じ位置に置く。上端で切れている行を基準にしないのは、その行が新しいページで後から伸びるとぶん（実測 21 px）ずれるため。新しいページにその行が無いとき（Mac が電話に送るのは最後の 10 ターン）は先頭に置く。古いページを外すのは、時間ではなく**行が描けたとき**（以前は接続後 5 秒で無条件に外していて、毎秒 60 KB では最初の行が出るまで 12 秒かかり、空白が見えていた）
-2. **慣性スクロール中に文章が飛ぶ。** 行は描かれたあとも `engine_ui_render` を 1 行ずつ Mac に頼み、返事が来るたびに高さが変わる（31 → 178 px など。遅い回線では何秒も続く）。サムネイルも同じ。WebKit は上の行が伸びると `scrollTop` を補正する（`overflow-anchor`。iOS 27.0 で有効を確認）ので、止まっていれば文章は動かない。**慣性中は次のフレームで慣性側の位置が上書きして、補正が消える。** **直し方**: `MirrorScrollHold` が、スクロール中（`canopyScroll` で JS が知らせる）はこの返事と `img/` のアセットだけを待たせ、止まってから流す。上限は 10 秒
+1. **ページの作り直しで末尾に戻る。** Mac が resume を断ると（または電話が `since` を送れないと）、ページはゼロから作り直され、新しいページは末尾で開く。古いページは、新しいページに行が描けるまで「Updating…」付きで上に載っている。**直し方**: 外す直前に `MirrorReadingPosition` が古いページの行の ID（`data-row-id` / `data-bookmark-uuid`）と位置を読み、新しいページで同じ行を同じ位置に置く。基準は画面の中で始まる最初の行。上端で切れている行は、新しいページで後から伸びると、そのぶん（実測 21 px）下の文章がずれる。その行が無ければ下の行、上の行の順に探す。電話に届くのは最後の 10 ターンだけなので、それより古い所を読んでいたときは新しいページの先頭になる
+   - 置いたあとも、行が伸びるたびに同じ位置へ置き直す（触れるまで、最長 30 秒）。作り直した直後の行は背が低く、本来は画面の外にある行が基準の行より上に入り込んで、画面の中で伸びる。WebKit の補正は上端が基準なので、これには効かない（230 px ずれた）
+   - **固定秒数で外さない。** 毎秒 60 KB では最初の行まで 12 秒かかり、5 秒で外すと空白が見えた。ページの状態で決める（`loadingState_` か空の `#root` なら待つ。行でも読み込み中でもないものが 5 秒続いたら外す。空の会話やサインイン）
+   - **覆っている古いページは、外すまで捨てない。** その間に切断や画面を離れることがあると、次に開いたときにまた使う（`MirrorSessionCache.retire`）
+   - **ライブで届いた文章の行は `data-row-id` が `msg_…:0`、再読み込みでは uuid になる。** `data-bookmark-uuid` は両方で transcript の uuid と同じ（27 行で確認）。だから両方で探す
+   - **ロックして戻る経路では、新しい画面の `.task` が古い画面の `onDisappear` より約 20 ms 先に走る**（iOS 27.0）。古い画面が保存する前に取りに行くので、古いページも resume の起点も見つからず、毎回まるごと読み直していた。`MirrorSessionCache.replaceOnScreen` が、置き換えられる側を先に retire する
+   - 対象は `LiveFirstConversation` だけ。Open on Mac の `MirrorLiveView` は古いページを持たないので末尾に戻る
+2. **慣性スクロール中に文章が飛ぶ。** mod が描きうる行は、描かれたあとに `engine_ui_render` を 1 行ずつ Mac に頼み、返事が来ると高さが変わる（31 → 178 px など。遅い回線では何秒も続く）。サムネイルも同じ。WebKit は上の行が伸びると `scrollTop` を補正する（`overflow-anchor`。iOS 27.0 で有効を確認）ので、止まっていれば文章は動かない。**慣性中は次のフレームで慣性側が位置を上書きして、補正が消える。** **直し方**: `MirrorScrollHold` が、スクロール中（`canopyScroll` で JS が知らせる）はこの返事と `img/` のアセットだけを待たせ、止まってから流す。上限は 10 秒。返事を待たせたまま離れたページは resume しない（流した返事へのページの次の依頼が、もう届かないため）
 
-新しいページや注入 JS が自分でスクロールするときは、**先に `wheel` イベントを出す**。extension も Mac の `ScrollPreserveScript` も、入力の無いスクロールを「レイアウトのせい」とみなして末尾に戻す。
+注入 JS がページをスクロールするときは、**先に `wheel` イベントを出す**。出さないと、Mac の `ScrollPreserveScript` が末尾から上への移動を「レイアウトのせい」とみなして末尾に戻す。extension は、高さが変わった回のスクロールを無視して末尾を追い続ける。
 
 **ページ側で `requestAnimationFrame` を待つ JS には、必ず `setTimeout` の逃げ道を付ける。** 画面に出ていない webview では呼ばれず、`callAsyncJavaScript` が返らない（テストが 45 分固まって見つかった）。
 
-**再現の仕方**: 自分の Mac の daemon は Unix ソケット（`~/Library/Application Support/Canopy/daemon-sh.saqoo.Canopy.sock`）でも同じミラーのプロトコルを受け、同じユーザーなら password を見ない。127.0.0.1 の TCP からここへ中継して帯域と遅延を絞る proxy を書き、`SIMCTL_CHILD_CANOPY_MIRROR_ATTACH=127.0.0.1:<port>/<resumeId>` で起動したシミュレータをつなぐ。`attach_ok` の `userScripts` に計測用の JS を足せるので、アプリを変えずに測れる。proxy は attach の `token` を使い捨ての値と照合すること。初回は通知の許可ダイアログがタッチを全部奪う。
+**再現の仕方**: 自分の Mac の daemon は Unix ソケット（`~/Library/Application Support/Canopy/daemon-sh.saqoo.Canopy.sock`）でも同じミラーのプロトコルを受け、同じユーザーなら password を見ない。127.0.0.1 の TCP からここへ中継して帯域と遅延を絞る proxy を書き、`SIMCTL_CHILD_CANOPY_MIRROR_ATTACH=127.0.0.1:<port>/<resumeId>` と `SIMCTL_CHILD_CANOPY_MIRROR_TOKEN=<使い捨ての値>` で起動したシミュレータをつなぐ。
+
+- **proxy は、1 行目がその token を持つ `attach` でない接続を全部切る。** ソケットは `hello` や `list_recents` も password なしで受けるので、素通しにすると同じ Mac の誰でも使える
+- attach から `compress` を外す。外さないと `attach_ok` が `Z` フレームで来て書き換えられない。外せば `userScripts` に計測用の JS を足せて、アプリを変えずに測れる
+- この起動方法は `MirrorLiveView` なので、症状 1 は通らない。症状 1 は `.live` の行き先を一時的に `LiveFirstConversation` に変えて測った
+- 初回は通知の許可ダイアログがタッチを全部奪う。アプリを消すとアセットのキャッシュも消えるので、遅い回線の前に速い回線で 1 回つなぐ
 
 ### ライブ画面に注入する JS が当てにしているページの形
 
@@ -496,7 +507,7 @@ git rebase origin/main --update-refs
 
 | | |
 |---|---|
-| Swift テスト | 353（CI の床に合わせた値） |
+| Swift テスト | 371（CI の床に合わせた値） |
 | worker テスト | 137（2026-09-11 実測） |
 | `relay-event-probe.mjs` | 12 チェック全 PASS |
 | DO の append 1 件 | 248 rows_read（3 つの上限すべて満杯、2026-09-11 実測）/ 210（生きているセッション 1 本） |

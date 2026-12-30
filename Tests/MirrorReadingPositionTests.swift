@@ -7,28 +7,20 @@ import WebKit
 @MainActor
 @Suite(.timeLimit(.minutes(1)))
 struct MirrorReadingPositionTests {
-    private final class Loaded: NSObject, WKNavigationDelegate {
-        var done: CheckedContinuation<Void, Never>?
-        func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) { done?.resume(); done = nil }
-    }
-
-    /// A conversation of `ids`, each row `height` tall, in a 400 pt scroll area that a page keeps at its bottom
-    /// until a wheel event says the reader left it.
-    private func page(_ ids: [Int], height: Int) async -> WKWebView {
-        let webView = WKWebView(frame: CGRect(x: 0, y: 0, width: 390, height: 400))
+    /// A conversation of `ids`, each row `height` tall, in a 400 pt scroll area `offset` pt down the page. Like the
+    /// real page with the Mac's script, it goes back to its bottom on a scroll no wheel event came before.
+    private func page(_ ids: [Int], height: Int, offset: Int = 0,
+                      row: (Int) -> String = { "data-row-id='r\($0)' data-bookmark-uuid='u\($0)'" }) async -> WKWebView {
+        let webView = WKWebView(frame: CGRect(x: 0, y: 0, width: 390, height: 600))
         webView.configuration.userContentController.addUserScript(
             WKUserScript(source: MirrorReadingPosition.script, injectionTime: .atDocumentEnd, forMainFrameOnly: true))
-        let rows = ids.map { "<div data-transcript-message data-row-id='r\($0)' data-bookmark-uuid='u\($0)' style='height:\(height)px'></div>" }
-        let loaded = Loaded()
-        webView.navigationDelegate = loaded
-        await withCheckedContinuation { done in
-            loaded.done = done
-            webView.loadHTMLString("""
-            <!doctype html><body style='margin:0'><div id=s style='height:400px;overflow-y:auto'>\(rows.joined())</div>
+        let rows = ids.map { "<div data-transcript-message \(row($0)) style='height:\(height)px'></div>" }
+        await PageLoad.html("""
+            <!doctype html><body style='margin:0'><div style='height:\(offset)px'></div>
+            <div id=s style='height:400px;overflow-y:auto'><div>\(rows.joined())</div></div>
             <script>let away=false;s.addEventListener('wheel',e=>{away=e.deltaY<0});
             s.addEventListener('scroll',()=>{if(!away)s.scrollTop=s.scrollHeight});s.scrollTop=s.scrollHeight</script>
-            """, baseURL: nil)
-        }
+            """, in: webView)
         return webView
     }
 
@@ -36,8 +28,12 @@ struct MirrorReadingPositionTests {
         try #require(try await webView.evaluateJavaScript(js) as? Double)
     }
 
-    private func top(ofRow id: String, in webView: WKWebView) async throws -> Double {
-        try await number("document.querySelector('[data-row-id=\(id)]').getBoundingClientRect().top", in: webView)
+    /// Where a row is in the scroll area, after the scroll event the page reacts to.
+    private func top(ofRow id: Int, in webView: WKWebView) async throws -> Double {
+        try await number("""
+            s.dispatchEvent(new Event('scroll'));
+            document.querySelectorAll('[data-transcript-message]')[\(id)].getBoundingClientRect().top - s.getBoundingClientRect().top
+            """, in: webView)
     }
 
     /// Scrolls like a reader: the wheel event first, then the offset.
@@ -45,46 +41,95 @@ struct MirrorReadingPositionTests {
         _ = try await webView.evaluateJavaScript("s.dispatchEvent(new WheelEvent('wheel',{deltaY:-1}));s.scrollTop=\(offset)")
     }
 
-    @Test func theFirstRowThatStartsOnScreenStaysWhereItWas() async throws {
-        let old = await page(Array(1...40), height: 100)
-        try await read(at: 2030, in: old)
+    private func carry(from old: WKWebView, readAt offset: Int, to new: WKWebView) async throws {
+        try await read(at: offset, in: old)
         let position = try #require(await MirrorReadingPosition(of: old))
-        // Shorter history and taller rows, as after a rebuild.
-        let new = await page(Array(11...45), height: 170)
         await position.restore(in: new)
-        #expect(try await top(ofRow: "r22", in: old) == 70)
-        #expect(try await top(ofRow: "r22", in: new) == 70)
+    }
+
+    @Test func theFirstRowThatStartsOnScreenStaysWhereItWas() async throws {
+        let old = await page(Array(1...40), height: 100, offset: 30)
+        // Shorter history, taller rows and another header, as after a rebuild.
+        let new = await page(Array(11...45), height: 170, offset: 80)
+        try await carry(from: old, readAt: 2030, to: new)
+        #expect(try await top(ofRow: 22 - 1, in: old) == 70)
+        #expect(try await top(ofRow: 22 - 11, in: new) == 70)
+    }
+
+    /// Rows start short in a rebuilt page, so some that belong above the screen grow on it.
+    @Test func rowsGrowingOnScreenDoNotPushTheRowAway() async throws {
+        let old = await page(Array(1...40), height: 100)
+        let new = await page(Array(1...40), height: 40)
+        try await carry(from: old, readAt: 2030, to: new)
+        try await grow(new, to: 100)
+        #expect(try await top(ofRow: 22 - 1, in: new) == 70)
+    }
+
+    @Test func aTouchEndsTheHoldOnTheRow() async throws {
+        let old = await page(Array(1...40), height: 100)
+        let new = await page(Array(1...40), height: 40)
+        try await carry(from: old, readAt: 2030, to: new)
+        _ = try await new.evaluateJavaScript("s.dispatchEvent(new Event('touchstart',{bubbles:true}));s.scrollTop=0")
+        try await grow(new, to: 100)
+        #expect(try await number("s.scrollTop", in: new) < 100)
+    }
+
+    private func grow(_ webView: WKWebView, to height: Int) async throws {
+        _ = try await webView.evaluateJavaScript(
+            "document.querySelectorAll('[data-transcript-message]').forEach(r=>{r.style.height='\(height)px'})")
+        try await Task.sleep(for: .milliseconds(300))
     }
 
     @Test func aRowTallerThanTheScreenKeepsItsOwnOffset() async throws {
         let old = await page(Array(1...10), height: 1000)
-        try await read(at: 2300, in: old)
-        let position = try #require(await MirrorReadingPosition(of: old))
-        let new = await page(Array(3...12), height: 1000)
-        await position.restore(in: new)
-        #expect(try await top(ofRow: "r3", in: new) == -300)
+        let new = await page(Array(3...12), height: 1200)
+        try await carry(from: old, readAt: 2300, to: new)
+        #expect(try await top(ofRow: 0, in: new) == -300)
     }
 
-    @Test func aPageAtItsBottomHasNoPosition() async {
+    @Test func aPageNearItsBottomHasNoPosition() async throws {
         let page = await page(Array(1...40), height: 100)
         #expect(await MirrorReadingPosition(of: page) == nil)
+        try await read(at: 3600 - 40, in: page)
+        #expect(await MirrorReadingPosition(of: page) == nil)
+        try await read(at: 3600 - 60, in: page)
+        #expect(await MirrorReadingPosition(of: page) != nil)
     }
 
     @Test func aMissingRowGivesWayToTheNextOne() async throws {
         let old = await page(Array(1...40), height: 100)
-        try await read(at: 2030, in: old)
-        let position = try #require(await MirrorReadingPosition(of: old))
         let new = await page(Array(11...20) + Array(23...60), height: 100)
-        await position.restore(in: new)
-        #expect(try await top(ofRow: "r23", in: new) == 170)
+        try await carry(from: old, readAt: 2030, to: new)
+        #expect(try await top(ofRow: 10, in: new) == 170)
     }
 
     @Test func rowsOlderThanTheNewPageLeadToItsTop() async throws {
         let old = await page(Array(1...40), height: 100)
-        try await read(at: 230, in: old)
-        let position = try #require(await MirrorReadingPosition(of: old))
         let new = await page(Array(30...60), height: 100)
-        await position.restore(in: new)
+        try await carry(from: old, readAt: 230, to: new)
         #expect(try await number("s.scrollTop", in: new) == 0)
+    }
+
+    /// The newest rows can be named differently once replayed; the rows above them still place the reader.
+    @Test func rowsBelowThatAreGoneFallBackToTheOnesAbove() async throws {
+        let old = await page(Array(1...40), height: 100)
+        let new = await page(Array(1...36) + Array(101...110), height: 100)
+        try await carry(from: old, readAt: 3530, to: new)
+        #expect(try await top(ofRow: 36 - 1, in: new) == -30)
+    }
+
+    @Test func aPageThatSharesNoRowStaysAtItsBottom() async throws {
+        let old = await page(Array(1...40), height: 100)
+        let new = await page(Array(101...140), height: 100)
+        try await carry(from: old, readAt: 2030, to: new)
+        #expect(try await number("s.scrollTop", in: new) == 3600)
+    }
+
+    /// A reply streamed live has another row id than its replay, and the same message uuid.
+    @Test func aRowIsFoundByItsMessageWhenItsRowIdChanged() async throws {
+        let old = await page(Array(1...40), height: 100) { "data-row-id='live\($0)' data-bookmark-uuid='u\($0)'" }
+        let new = await page(Array(1...40), height: 100)
+        try await carry(from: old, readAt: 2030, to: new)
+        #expect(try await top(ofRow: 21, in: new) == 70)
     }
 }

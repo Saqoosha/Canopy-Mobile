@@ -4,30 +4,38 @@ import Foundation
 ///
 /// WebKit keeps the text still when a row above the screen grows, but a momentum scroll overwrites that correction
 /// on its next frame, and the text jumps by the growth (measured on iOS 27.0 with a row grown by 145 px). On a slow
-/// link rows grow for seconds after the conversation is drawn: each asks the Mac how its mods draw it, and each
+/// link rows grow for seconds after the conversation is drawn: those a mod can draw each ask the Mac how, and each
 /// thumbnail is fetched on its own.
 @MainActor
 final class MirrorScrollHold {
     /// Well under the 25 s after which the page counts an unanswered row as overdue.
     nonisolated static let limit: Duration = .seconds(10)
 
+    private let limit: Duration
     private(set) var isScrolling = false
+    /// Whether a frame is among what waits, as opposed to thumbnails only.
+    private(set) var holdsFrames = false
     private var waiting: [() -> Void] = []
     private var deadline: Task<Void, Never>?
 
-    var isEmpty: Bool { waiting.isEmpty }
-
-    /// Runs `work` now, or once the scroll has come to rest.
-    func run(_ work: @escaping () -> Void) {
-        if isScrolling { waiting.append(work) } else { work() }
+    init(limit: Duration = MirrorScrollHold.limit) {
+        self.limit = limit
     }
 
+    /// Runs `work` now, or once the scroll has come to rest.
+    func run(isFrame: Bool = false, _ work: @escaping () -> Void) {
+        guard isScrolling else { return work() }
+        waiting.append(work)
+        if isFrame { holdsFrames = true }
+    }
+
+    /// Each new touch reports `true` again and gets the whole limit.
     func scrollingChanged(to scrolling: Bool) {
         guard scrolling else { return release() }
-        guard !isScrolling else { return }
         isScrolling = true
-        deadline = Task { [weak self] in
-            try? await Task.sleep(for: Self.limit)
+        deadline?.cancel()
+        deadline = Task { [weak self, limit] in
+            try? await Task.sleep(for: limit)
             guard !Task.isCancelled else { return }
             self?.release()
         }
@@ -38,6 +46,7 @@ final class MirrorScrollHold {
         deadline?.cancel()
         deadline = nil
         isScrolling = false
+        holdsFrames = false
         let held = waiting
         waiting = []
         held.forEach { $0() }
@@ -60,17 +69,22 @@ final class MirrorScrollHold {
         path.hasPrefix("img/")
     }
 
-    /// Reports `true` when a finger starts moving and `false` once nothing has scrolled for 150 ms after it lifted.
+    /// Reports `true` when a finger starts moving and `false` once nothing has scrolled for 200 ms after it lifted.
     /// A touch that catches a moving page can end without a `touchend`, so a still finger also counts as rest after 1 s.
+    ///
+    /// Scrolls at the bottom do not count without a finger: the page makes those itself while an answer streams.
     nonisolated static let activityScript = """
     (() => {
       let on = false, touching = false, timer = 0;
-      const report = v => { if (v !== on) { on = v; try { window.webkit.messageHandlers.canopyScroll.postMessage(v) } catch (x) {} } };
-      const beat = () => { clearTimeout(timer); timer = setTimeout(() => { touching = false; report(false) }, touching ? 1000 : 150) };
+      const report = v => { on = v; try { window.webkit.messageHandlers.canopyScroll.postMessage(v) } catch (x) {} };
+      const rest = () => { touching = false; report(false) };
+      // Two steps, so that after a stall the scroll events that waited with the timer are seen first.
+      const beat = () => { clearTimeout(timer); timer = setTimeout(() => { timer = setTimeout(rest, 50) }, touching ? 950 : 150) };
+      const atBottom = e => e.scrollHeight - e.scrollTop - e.clientHeight < 50;
       const quiet = { capture: true, passive: true };
-      addEventListener('touchmove', () => { touching = true; report(true); beat() }, quiet);
+      addEventListener('touchmove', () => { if (!touching) { touching = true; report(true) } beat() }, quiet);
       for (const t of ['touchend', 'touchcancel']) addEventListener(t, () => { touching = false; if (on) beat() }, quiet);
-      addEventListener('scroll', () => { if (on) beat() }, quiet);
+      addEventListener('scroll', e => { if (on && (touching || !atBottom(e.target.documentElement ?? e.target))) beat() }, quiet);
     })()
     """
 }

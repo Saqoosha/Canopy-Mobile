@@ -219,6 +219,19 @@ R=$(osascript -e 'tell application "System Events" to tell process "iPhone Mirro
 
 **対策**: `MirrorLink.stalledBeforeAttach`（TCP は Mac に繋がった、そのあとネットワーク由来で失敗した、attach への応答は来ていない）のときだけ、`LiveFirstConversation` が自動で再 attach する。再試行が始まったあとは、TCP が繋がらなかった回も続行する（Tailscale が経路を張り直している最中にあたる）。`MirrorStall.budget`（90 秒）は最初の失敗から数えるので、タップから諦めるまでは最大で約 2 分（1 回の試行は接続待ち 10 秒 + 応答待ち 10 秒で最長 20 秒、それが最初と最後に付く）。再試行の判断は `[stall]` の NSLog に出る。TCP が繋がらない失敗（Mac がスリープ中、tailnet にいない）は対象外で、今までどおり約 10 秒でオフライン表示に落ちる —— 1 分で治る種類の障害ではないため。バックグラウンド中に落ちたものも対象外で、既存の `BackgroundReturn` が前面復帰時に繋ぎ直す。Mac が拒否したもの（`attach_error`）と、attach 後の切断も対象外。後者には既存の `BackgroundReturn` がある。**Open on Mac の `MirrorLiveView` は対象外**: 最初の attach は `open: .new` で、今回の形では Mac がセッションを開始済みなので、繰り返すと Mac にセッションが二重にできうる。
 
+### 遅い回線でライブ画面の読んでいた位置が飛ぶ問題
+
+**症状**: 回線が遅いと、ログを読んでいる途中で画面の位置が変わる。飛び方は 2 つある。
+
+1. **ページの作り直しで末尾に戻る。** Mac が resume を断ると（または電話が `since` を送れないと）、ページはゼロから作り直され、新しいページは末尾で開く。古いページは新しいページが描けるまで「Updating…」付きで上に載っている。**直し方**: 外す直前に `MirrorReadingPosition` が、画面の中で始まる最初の行の `data-row-id` / `data-bookmark-uuid` と位置を読み、新しいページで同じ行を同じ位置に置く。上端で切れている行を基準にしないのは、その行が新しいページで後から伸びるとぶん（実測 21 px）ずれるため。新しいページにその行が無いとき（Mac が電話に送るのは最後の 10 ターン）は先頭に置く。古いページを外すのは、時間ではなく**行が描けたとき**（以前は接続後 5 秒で無条件に外していて、毎秒 60 KB では最初の行が出るまで 12 秒かかり、空白が見えていた）
+2. **慣性スクロール中に文章が飛ぶ。** 行は描かれたあとも `engine_ui_render` を 1 行ずつ Mac に頼み、返事が来るたびに高さが変わる（31 → 178 px など。遅い回線では何秒も続く）。サムネイルも同じ。WebKit は上の行が伸びると `scrollTop` を補正する（`overflow-anchor`。iOS 27.0 で有効を確認）ので、止まっていれば文章は動かない。**慣性中は次のフレームで慣性側の位置が上書きして、補正が消える。** **直し方**: `MirrorScrollHold` が、スクロール中（`canopyScroll` で JS が知らせる）はこの返事と `img/` のアセットだけを待たせ、止まってから流す。上限は 10 秒
+
+新しいページや注入 JS が自分でスクロールするときは、**先に `wheel` イベントを出す**。extension も Mac の `ScrollPreserveScript` も、入力の無いスクロールを「レイアウトのせい」とみなして末尾に戻す。
+
+**ページ側で `requestAnimationFrame` を待つ JS には、必ず `setTimeout` の逃げ道を付ける。** 画面に出ていない webview では呼ばれず、`callAsyncJavaScript` が返らない（テストが 45 分固まって見つかった）。
+
+**再現の仕方**: 自分の Mac の daemon は Unix ソケット（`~/Library/Application Support/Canopy/daemon-sh.saqoo.Canopy.sock`）でも同じミラーのプロトコルを受け、同じユーザーなら password を見ない。127.0.0.1 の TCP からここへ中継して帯域と遅延を絞る proxy を書き、`SIMCTL_CHILD_CANOPY_MIRROR_ATTACH=127.0.0.1:<port>/<resumeId>` で起動したシミュレータをつなぐ。`attach_ok` の `userScripts` に計測用の JS を足せるので、アプリを変えずに測れる。proxy は attach の `token` を使い捨ての値と照合すること。初回は通知の許可ダイアログがタッチを全部奪う。
+
 ### ライブ画面に注入する JS が当てにしているページの形
 
 `MirrorWebView` の user script は extension のページの中身に依存する。クラス名はハッシュ付きなので前方一致（`[class*=header_]`）で引く。
@@ -483,7 +496,7 @@ git rebase origin/main --update-refs
 
 | | |
 |---|---|
-| Swift テスト | 342（CI の床に合わせた値） |
+| Swift テスト | 353（CI の床に合わせた値） |
 | worker テスト | 137（2026-09-11 実測） |
 | `relay-event-probe.mjs` | 12 チェック全 PASS |
 | DO の append 1 件 | 248 rows_read（3 つの上限すべて満杯、2026-09-11 実測）/ 210（生きているセッション 1 本） |

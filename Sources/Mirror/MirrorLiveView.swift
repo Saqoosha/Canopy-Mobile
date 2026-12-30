@@ -221,17 +221,16 @@ struct MirrorLiveContent: View {
                 }
             }
             .task(id: model.transcriptDelivered) {
-                guard model.transcriptDelivered, model.stalePage != nil else { return }
-                await model.page.waitUntilDrawn()
-                guard !Task.isCancelled else { return }
-                _ = model.takeStalePage()
+                guard model.transcriptDelivered else { return }
+                await replaceStalePage(limit: .seconds(15))
             }
-            // A Mac that answers the page's transcript some other way never reports it delivered.
+            // A Mac that answers the page's transcript some other way never reports it delivered. The limit is long
+            // because a transcript still on its way over a slow link looks the same.
             .task(id: model.attachedCount) {
                 guard model.attachedCount > 0, model.stalePage != nil else { return }
                 try? await Task.sleep(for: .seconds(5))
-                guard !Task.isCancelled else { return }
-                _ = model.takeStalePage()
+                guard !Task.isCancelled, !model.transcriptDelivered else { return }
+                await replaceStalePage(limit: .seconds(60))
             }
             .onChange(of: model.failure) { _, reason in
                 guard let reason else { return }
@@ -250,6 +249,16 @@ struct MirrorLiveContent: View {
             .overlay(alignment: .top) { MirrorFileOverlay(files: model.files) }
             .quickLookPreview(Bindable(model.files).received)
 
+    }
+
+    /// Uncovers the new page once it has drawn the conversation, at the place the reader had in the stale one.
+    private func replaceStalePage(limit: Duration) async {
+        guard model.stalePage != nil else { return }
+        await model.page.waitUntilDrawn(limit: limit)
+        guard !Task.isCancelled, let stalePage = model.stalePage else { return }
+        await model.page.takeReadingPosition(from: stalePage)
+        guard !Task.isCancelled else { return }
+        _ = model.takeStalePage()
     }
 
     @ViewBuilder

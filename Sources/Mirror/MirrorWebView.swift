@@ -13,6 +13,8 @@ final class MirrorAssetSchemeHandler: NSObject, WKURLSchemeHandler {
 
     /// Set when the pooled webview is handed to an attach; nil while it waits in the pool.
     weak var link: MirrorLink?
+    /// The attached page's hold on what changes row heights; a thumbnail waits in it.
+    weak var hold: MirrorScrollHold?
     var entryHTML = ""
     var cache: MirrorAssetCache?
     private var live: Set<ObjectIdentifier> = []
@@ -27,7 +29,7 @@ final class MirrorAssetSchemeHandler: NSObject, WKURLSchemeHandler {
         }
         let path = String(url.path.drop { $0 == "/" })
         if let cached = cache?.load(path: path) {
-            finish(task, key: key, data: cached.data, mime: cached.mime, url: url)
+            answer(path) { self.finish(task, key: key, data: cached.data, mime: cached.mime, url: url) }
             return
         }
         Task { @MainActor in
@@ -35,13 +37,17 @@ final class MirrorAssetSchemeHandler: NSObject, WKURLSchemeHandler {
                 guard let link else { throw MirrorLink.AssetError.closed }
                 let asset = try await link.requestAsset(path: path)
                 cache?.store(path: path, data: asset.data, mime: asset.mime)
-                finish(task, key: key, data: asset.data, mime: asset.mime, url: url)
+                answer(path) { self.finish(task, key: key, data: asset.data, mime: asset.mime, url: url) }
             } catch {
                 logger.error("asset \(path, privacy: .public) failed: \(error.localizedDescription, privacy: .public)")
                 guard live.remove(key) != nil else { return }
                 task.didFailWithError(error)
             }
         }
+    }
+
+    private func answer(_ path: String, _ finish: @escaping () -> Void) {
+        if let hold, MirrorScrollHold.canWait(assetPath: path) { hold.run(finish) } else { finish() }
     }
 
     func webView(_ webView: WKWebView, stop task: any WKURLSchemeTask) {
@@ -77,8 +83,11 @@ final class MirrorPage {
 
     /// Unhooks the page like `close` but hands back its webview, still showing the last conversation it drew.
     func retire() -> RetiredMirrorPage? {
+        // Its link counted these as delivered, but what the page asks for on getting them now goes nowhere.
+        let wasHolding = coordinator?.hold.isEmpty == false
+        coordinator?.hold.release()
         // Frames still queued, or a reload since it loaded, mean the page does not hold what its link counted.
-        let intact = coordinator.map { $0.pageIsReady && $0.queued.isEmpty && !$0.reloaded } ?? false
+        let intact = coordinator.map { $0.pageIsReady && $0.queued.isEmpty && !$0.reloaded && !wasHolding } ?? false
         let kept = webView.map { RetiredMirrorPage(webView: $0, handler: handler, proxy: proxy, intact: intact) }
         if let webView {
             for name in MirrorWebView.handlerNames {
@@ -89,6 +98,7 @@ final class MirrorPage {
         coordinator?.deliver = nil
         coordinator?.queued = []
         handler?.link = nil
+        handler?.hold = nil
         webView = nil
         coordinator = nil
         handler = nil
@@ -101,6 +111,7 @@ final class MirrorPage {
         guard webView == nil, let handler = retired.handler, let proxy = retired.proxy else { return }
         let coordinator = MirrorWebView.Coordinator(link: link, pageIsReady: true)
         handler.link = link
+        handler.hold = coordinator.hold
         proxy.target = coordinator
         let ucc = retired.webView.configuration.userContentController
         for name in MirrorWebView.handlerNames { ucc.add(proxy, name: name) }
@@ -112,16 +123,28 @@ final class MirrorPage {
         self.proxy = proxy
     }
 
-    /// Waits until the drawn conversation stops growing: two equal heights 150 ms apart, or 3 s at most.
-    func waitUntilDrawn() async {
-        var last = -1
-        for _ in 0..<20 {
+    /// Waits until the conversation is drawn and stops growing: two equal heights 150 ms apart, or 3 s of growth.
+    /// Gives up after `limit` with no row drawn; on a slow link the first rows come seconds after the transcript.
+    func waitUntilDrawn(limit: Duration) async {
+        let start = ContinuousClock.now
+        var last = 0
+        var growing = 0
+        while growing < 20, ContinuousClock.now - start < limit {
             try? await Task.sleep(for: .milliseconds(150))
-            guard let webView, let height = try? await webView.evaluateJavaScript(
-                "window.__canopyConversationHeight?.() ?? 0") as? Int else { return }
-            if height > 0, height == last { return }
+            guard !Task.isCancelled, let webView, let height = try? await webView.evaluateJavaScript(
+                "document.querySelector('[data-transcript-message]') ? window.__canopyConversationHeight?.() ?? 0 : 0") as? Int
+            else { return }
+            guard height > 0 else { continue }
+            if height == last { return }
             last = height
+            growing += 1
         }
+    }
+
+    /// Puts this page where the reader was in `stale`, the page it is about to replace.
+    func takeReadingPosition(from stale: RetiredMirrorPage) async {
+        guard let webView, let position = await MirrorReadingPosition(of: stale.webView) else { return }
+        await position.restore(in: webView)
     }
 }
 
@@ -177,7 +200,7 @@ struct MirrorWebView: UIViewRepresentable {
     /// Collapses the page's own title row, for screens whose navigation bar tracks the session's title.
     var hidesHeader = false
 
-    static let handlerNames = ["vscodeHost", "consoleLog", "canopyLink", "canopyInputWidth", "canopySignIn"]
+    static let handlerNames = ["vscodeHost", "consoleLog", "canopyLink", "canopyInputWidth", "canopySignIn", "canopyScroll"]
 
     /// Opens `url` in an in-app Safari sheet over the page, so the app stays in the foreground:
     /// a trip to Safari closes the socket and the return rebuilds the page, losing its code field.
@@ -229,6 +252,7 @@ struct MirrorWebView: UIViewRepresentable {
         if let kept = page.webView { return kept }
         let prepared = MirrorWebViewPool.take()
         prepared.handler.link = link
+        prepared.handler.hold = context.coordinator.hold
         prepared.handler.entryHTML = attached.html
         prepared.handler.cache = MirrorAssetCache(version: attached.extensionVersion)
         prepared.proxy.target = context.coordinator
@@ -274,15 +298,23 @@ struct MirrorWebView: UIViewRepresentable {
                 coordinator.queued.append(line)
                 return
             }
-            // As a string literal, not source: JSON allows U+2028/2029 where JavaScript source does not.
-            guard let literal = try? JSONSerialization.data(withJSONObject: [line]),
-                  let array = String(data: literal, encoding: .utf8)
-            else { return }
-            webView?.evaluateJavaScript("window.postMessage(JSON.parse(\(array)[0]),'*')") { _, error in
-                if let error { logger.error("deliver failed: \(error.localizedDescription, privacy: .public)") }
+            if coordinator.hold.isScrolling, MirrorScrollHold.canWait(frame: line) {
+                coordinator.hold.run { post(line, to: webView) }
+            } else {
+                post(line, to: webView)
             }
         }
         coordinator.deliver = link.onFrame
+    }
+
+    private static func post(_ line: String, to webView: WKWebView?) {
+        // As a string literal, not source: JSON allows U+2028/2029 where JavaScript source does not.
+        guard let literal = try? JSONSerialization.data(withJSONObject: [line]),
+              let array = String(data: literal, encoding: .utf8)
+        else { return }
+        webView?.evaluateJavaScript("window.postMessage(JSON.parse(\(array)[0]),'*')") { _, error in
+            if let error { logger.error("deliver failed: \(error.localizedDescription, privacy: .public)") }
+        }
     }
 
     fileprivate static func sendWithReturnScript(_ on: Bool) -> String {
@@ -295,6 +327,7 @@ struct MirrorWebView: UIViewRepresentable {
         /// Frames that arrived before the page could receive them, in the order the Mac sent them.
         var queued: [String] = []
         private(set) var pageIsReady = false
+        let hold = MirrorScrollHold()
         /// Nil until applied, so an adopted page gets the current setting on its first update.
         var sendWithReturn: Bool?
         var deliver: ((String) -> Void)?
@@ -347,6 +380,10 @@ struct MirrorWebView: UIViewRepresentable {
                 if message.frameInfo.isMainFrame, let text = message.body as? String,
                    let url = link?.signInPageToReopen(text) {
                     MirrorWebView.presentSignInPage(url, over: message.webView)
+                }
+            case "canopyScroll":
+                if message.frameInfo.isMainFrame, let scrolling = message.body as? Bool {
+                    hold.scrollingChanged(to: scrolling)
                 }
             case "canopyLink":
                 if let text = message.body as? String, let url = URL(string: text), ["http", "https"].contains(url.scheme?.lowercased()) {
@@ -497,6 +534,8 @@ enum MirrorWebViewPool {
             injectionTime: .atDocumentEnd,
             forMainFrameOnly: true
         ))
+        ucc.addUserScript(WKUserScript(source: MirrorScrollHold.activityScript, injectionTime: .atDocumentStart, forMainFrameOnly: true))
+        ucc.addUserScript(WKUserScript(source: MirrorReadingPosition.script, injectionTime: .atDocumentEnd, forMainFrameOnly: true))
         let proxy = WeakMessageProxy()
         for name in MirrorWebView.handlerNames {
             ucc.add(proxy, name: name)

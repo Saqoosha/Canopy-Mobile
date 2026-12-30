@@ -50,12 +50,13 @@ struct MirrorRowHooks {
         let names = (message[place.body] as? [String: Any])?[place.names] as? [String]
         let kinds = names?.filter(Self.rowKinds.contains) ?? []
         // `engine_hooks_kept` belongs to no channel and carries an empty one.
-        let own = (message["channelId"] as? String).flatMap { $0.isEmpty ? nil : $0 }
-        guard isWaiting || !kinds.isEmpty, let channel = own ?? channelId else {
+        let channel = (message["channelId"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? channelId
+        guard isWaiting || (!kinds.isEmpty && channel != nil) else {
             return kinds.isEmpty && place.isLive && names != nil ? .release([frame], settled: names, failed: []) : .deliver
         }
         // Behind an older one even with nothing to ask, or the older one would land on top of it.
         waiting.append(frame)
+        guard let channel else { return .hold(questions: []) }
         return .hold(questions: kinds.filter { known.insert($0).inserted }.map { question(about: $0, on: channel) })
     }
 

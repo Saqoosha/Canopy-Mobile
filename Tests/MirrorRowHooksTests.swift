@@ -140,6 +140,16 @@ struct MirrorRowHooksTests {
         #expect(end.settled == ["Pane"])
     }
 
+    /// The page may not have named its channel yet; the frame waits all the same, and a kind it adds stays named.
+    @Test func aFrameWithNoChannelStillWaitsBehindAHeldOne() throws {
+        var hooks = MirrorRowHooks()
+        let asked = try questions(hooks.admit(push(["ToolUse"]), channelId: nil), on: "own")
+        #expect(try questions(hooks.admit(state([]), channelId: nil)).isEmpty)
+        #expect(try questions(hooks.admit(state(["ToolUse", "AgentRow"]), channelId: nil)).isEmpty)
+        let end = try released(hooks.admit(answer(asked["ToolUse"], builtIns), channelId: nil))
+        #expect(end.frames.map(names) == [[], [], ["AgentRow"]])
+    }
+
     @Test func anAnswerAfterTheReleaseIsSwallowedAndTheNextFrameAsksAgain() throws {
         var hooks = MirrorRowHooks()
         let asked = try questions(hooks.admit(state(["ToolUse"]), channelId: "page"))

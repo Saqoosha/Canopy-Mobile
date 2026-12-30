@@ -135,12 +135,15 @@ final class MirrorPage {
 
     /// Returns once the conversation is drawn and stops growing (two equal heights 150 ms apart, or 3 s of growth), or
     /// once the page has shown something else for `patience`: an empty conversation, a sign-in step. A page still
-    /// loading is waited for as long as it takes; uncovering it early shows a blank screen on a slow link.
-    static func waitUntilDrawn(_ webView: WKWebView, patience: Duration = .seconds(5)) async {
+    /// loading is waited for up to `limit`: uncovering it early shows a blank screen on a slow link, and one whose
+    /// script never arrives would stay covered for good.
+    static func waitUntilDrawn(_ webView: WKWebView, patience: Duration = .seconds(5),
+                               limit: Duration = .seconds(60)) async {
+        let start = ContinuousClock.now
         var last = 0
         var growing = 0
         var settledSince: ContinuousClock.Instant?
-        while growing < 20 {
+        while growing < 20, ContinuousClock.now - start < limit {
             try? await Task.sleep(for: .milliseconds(150))
             if Task.isCancelled { return }
             // An error is a page being replaced (a web content crash reloads it), so it counts as loading.
@@ -553,11 +556,11 @@ enum MirrorWebViewPool {
         // Used by `MirrorPageWebView` when the page leaves and re-enters the window: a scroll area
         // within 8 px of its bottom goes back to its bottom, any other to where it was. Re-applied when
         // those areas resize, for a second or until a touch. Also the status bar tap: the tallest
-        // scroll area (currently the conversation) goes to its top. The wheel event marks it as the user's scroll;
+        // scroll area (currently the conversation) goes to its top. It is marked as the user's scroll;
         // see `MirrorReadingPosition.script`.
         ucc.addUserScript(WKUserScript(
             source: """
-            (()=>{let saved=[];window.__canopySaveScroll=()=>{saved=[...document.querySelectorAll('*')].filter(e=>e.scrollHeight>e.clientHeight+1&&/auto|scroll/.test(getComputedStyle(e).overflowY)).map(e=>({e,top:e.scrollTop,bottom:e.scrollHeight-e.scrollTop-e.clientHeight<8}))};window.__canopyRestoreScroll=()=>{const live=saved.filter(s=>s.e.isConnected);const apply=()=>live.forEach(s=>{s.e.scrollTop=s.bottom?s.e.scrollHeight:s.top});apply();const ro=new ResizeObserver(apply);live.forEach(s=>ro.observe(s.e));const stop=()=>{ro.disconnect();clearTimeout(t);removeEventListener('touchstart',stop,true)};const t=setTimeout(stop,1000);addEventListener('touchstart',stop,true)};window.__canopyScrollToTop=()=>{const c=conversation();c?.dispatchEvent(new WheelEvent('wheel',{deltaY:-200,bubbles:true}));c?.scrollTo({top:0,behavior:'smooth'})};window.__canopyConversationHeight=()=>conversation()?.scrollHeight??document.body.scrollHeight;function conversation(){return [...document.querySelectorAll('*')].filter(e=>e.scrollHeight>e.clientHeight+1&&/auto|scroll/.test(getComputedStyle(e).overflowY)).sort((a,b)=>b.clientHeight-a.clientHeight)[0]}})()
+            (()=>{let saved=[];window.__canopySaveScroll=()=>{saved=[...document.querySelectorAll('*')].filter(e=>e.scrollHeight>e.clientHeight+1&&/auto|scroll/.test(getComputedStyle(e).overflowY)).map(e=>({e,top:e.scrollTop,bottom:e.scrollHeight-e.scrollTop-e.clientHeight<8}))};window.__canopyRestoreScroll=()=>{const live=saved.filter(s=>s.e.isConnected);const apply=()=>live.forEach(s=>{s.e.scrollTop=s.bottom?s.e.scrollHeight:s.top});apply();const ro=new ResizeObserver(apply);live.forEach(s=>ro.observe(s.e));const stop=()=>{ro.disconnect();clearTimeout(t);removeEventListener('touchstart',stop,true)};const t=setTimeout(stop,1000);addEventListener('touchstart',stop,true)};window.__canopyScrollToTop=()=>{const c=conversation();if(!c)return;window.__canopyMarkUserScroll?.(c);c.scrollTo({top:0,behavior:'smooth'})};window.__canopyConversationHeight=()=>conversation()?.scrollHeight??document.body.scrollHeight;function conversation(){return [...document.querySelectorAll('*')].filter(e=>e.scrollHeight>e.clientHeight+1&&/auto|scroll/.test(getComputedStyle(e).overflowY)).sort((a,b)=>b.clientHeight-a.clientHeight)[0]}})()
             """,
             injectionTime: .atDocumentEnd,
             forMainFrameOnly: true

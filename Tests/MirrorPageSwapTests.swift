@@ -38,6 +38,13 @@ struct MirrorPageSwapTests {
         #expect(try await !hasRow(page))
     }
 
+    /// The page's script never arrived; the old page must not block the screen for good.
+    @Test func aPageThatNeverLoadsIsShownAtTheLimit() async throws {
+        let page = await page("<div class=loadingState_x>Loading</div>")
+        await MirrorPage.waitUntilDrawn(page, limit: .milliseconds(500))
+        #expect(try await !hasRow(page))
+    }
+
     @Test func leavingEndsTheWait() async {
         let page = await page("<div class=loadingState_x>Loading</div>")
         let wait = Task { await MirrorPage.waitUntilDrawn(page) }

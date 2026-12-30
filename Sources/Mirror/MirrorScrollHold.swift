@@ -29,9 +29,10 @@ final class MirrorScrollHold {
         if isFrame { holdsFrames = true }
     }
 
-    /// Each new touch reports `true` again and gets the whole limit.
+    /// Each new touch reports `true` again. It gets the whole limit, unless something already waits on the running one.
     func scrollingChanged(to scrolling: Bool) {
         guard scrolling else { return release() }
+        guard waiting.isEmpty else { return }
         isScrolling = true
         deadline?.cancel()
         deadline = Task { [weak self, limit] in

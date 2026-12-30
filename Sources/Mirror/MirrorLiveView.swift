@@ -216,6 +216,10 @@ struct MirrorLiveContent: View {
                 // A model from the cache is already attached, so `attachedCount` will not change; report it here.
                 if case .attached(let attached) = model.phase { onAttached?(attached) }
             }
+            // An attach that asked the Mac to resume gets its key only once it is attached.
+            .onChange(of: cacheKey) { _, key in
+                if let key { MirrorSessionCache.replaceOnScreen(with: model, key: key) }
+            }
             .onDisappear {
                 if let cacheKey {
                     MirrorSessionCache.park(model, key: cacheKey)

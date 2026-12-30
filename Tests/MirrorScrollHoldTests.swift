@@ -63,6 +63,17 @@ struct MirrorScrollHoldTests {
         #expect(hold.isScrolling)
     }
 
+    @Test func heldWorkIsNotKeptLongerByAnotherTouch() async throws {
+        let hold = MirrorScrollHold(limit: .seconds(1))
+        var ran = false
+        hold.scrollingChanged(to: true)
+        hold.run { ran = true }
+        try await Task.sleep(for: .milliseconds(700))
+        hold.scrollingChanged(to: true)
+        try await Task.sleep(for: .milliseconds(600))
+        #expect(ran)
+    }
+
     private func frame(_ response: [String: Any], type: String = "response") throws -> String {
         let object: [String: Any] = ["type": "from-extension", "message": ["type": type, "requestId": "r", "response": response]]
         return String(decoding: try JSONSerialization.data(withJSONObject: object), as: UTF8.self)

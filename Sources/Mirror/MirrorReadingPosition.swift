@@ -50,13 +50,19 @@ struct MirrorReadingPosition {
     /// The new page's rows start short and grow for seconds on a slow link, some of them on screen above the reader's
     /// row, where WebKit's own correction does not help. So the row is put back on each growth until the reader acts.
     ///
-    /// Sends a wheel event before scrolling: without input the Mac's `ScrollPreserveScript` puts the page back at its
-    /// bottom, and the extension ignores a scroll that comes with a height change.
+    /// Sends a wheel event before each scroll: without input the Mac's `ScrollPreserveScript` puts the page back at its
+    /// bottom, and the extension ignores a scroll that comes with a height change. Both only count input of the last
+    /// 300 to 500 ms, and a busy page delivers its own scroll event later than that, so one is sent at once.
     static let script = """
     (() => {
       const rows = () => [...document.querySelectorAll('[data-transcript-message]')];
       const scroller = () => { let e = rows()[0]?.parentElement; while (e && !/auto|scroll/.test(getComputedStyle(e).overflowY)) e = e.parentElement; return e };
       const top = (r, s) => r.getBoundingClientRect().top - s.getBoundingClientRect().top;
+      // Cancelled, or WebKit scrolls by the delta of a made-up wheel event too.
+      window.__canopyMarkUserScroll = s => {
+        s.addEventListener('wheel', e => e.preventDefault(), { once: true, passive: false });
+        s.dispatchEvent(new WheelEvent('wheel', { deltaY: -200, bubbles: true, cancelable: true }));
+      };
       window.__canopyReadingPosition = () => {
         const s = scroller();
         if (!s || s.scrollHeight - s.scrollTop - s.clientHeight < 50) return null;
@@ -72,17 +78,24 @@ struct MirrorReadingPosition {
         const byId = new Map(), byUuid = new Map();
         for (const r of rows()) {
           if (!byId.has(r.dataset.rowId)) byId.set(r.dataset.rowId, r);
-          if (!byUuid.has(r.dataset.bookmarkUuid)) byUuid.set(r.dataset.bookmarkUuid, r);
+          byUuid.set(r.dataset.bookmarkUuid, byUuid.has(r.dataset.bookmarkUuid) ? null : r);
         }
         for (const m of marks) {
           const r = (m.id && byId.get(m.id)) || (m.uuid && byUuid.get(m.uuid));
           if (!r) continue;
-          s.dispatchEvent(new WheelEvent('wheel', { deltaY: -200, bubbles: true }));
-          const place = () => { if (r.isConnected) s.scrollTop += top(r, s) - m.top };
+          let placing = false;
+          const place = () => {
+            if (!r.isConnected) return;
+            placing = true;
+            window.__canopyMarkUserScroll(s);
+            placing = false;
+            s.scrollTop += top(r, s) - m.top;
+            s.dispatchEvent(new Event('scroll'));
+          };
           place();
           const growth = new ResizeObserver(place), acts = ['touchstart', 'wheel', 'keydown'];
           for (const c of s.children) growth.observe(c);
-          const end = () => { growth.disconnect(); acts.forEach(t => removeEventListener(t, end, true)) };
+          const end = () => { if (placing) return; growth.disconnect(); acts.forEach(t => removeEventListener(t, end, true)) };
           acts.forEach(t => addEventListener(t, end, { capture: true, passive: true }));
           setTimeout(end, 30000);
           return true;

@@ -8,7 +8,7 @@ import WebKit
 @Suite(.timeLimit(.minutes(1)))
 struct MirrorReadingPositionTests {
     /// A conversation of `ids`, each row `height` tall, in a 400 pt scroll area `offset` pt down the page. Like the
-    /// real page with the Mac's script, it goes back to its bottom on a scroll no wheel event came before.
+    /// Mac's script, it goes back to its bottom when a scroll leaves it with no wheel event in the last 500 ms.
     private func page(_ ids: [Int], height: Int, offset: Int = 0,
                       row: (Int) -> String = { "data-row-id='r\($0)' data-bookmark-uuid='u\($0)'" }) async -> WKWebView {
         let webView = WKWebView(frame: CGRect(x: 0, y: 0, width: 390, height: 600))
@@ -18,8 +18,10 @@ struct MirrorReadingPositionTests {
         await PageLoad.html("""
             <!doctype html><body style='margin:0'><div style='height:\(offset)px'></div>
             <div id=s style='height:400px;overflow-y:auto'><div>\(rows.joined())</div></div>
-            <script>let away=false;s.addEventListener('wheel',e=>{away=e.deltaY<0});
-            s.addEventListener('scroll',()=>{if(!away)s.scrollTop=s.scrollHeight});s.scrollTop=s.scrollHeight</script>
+            <script>let input=-1e9,bottom=true;const end=()=>s.scrollHeight-s.clientHeight-s.scrollTop<=20;
+            s.addEventListener('wheel',e=>{if(e.deltaY<0)input=performance.now()});
+            s.addEventListener('scroll',()=>{if(bottom&&!end()&&performance.now()-input>500)s.scrollTop=s.scrollHeight;bottom=end()});
+            s.scrollTop=s.scrollHeight</script>
             """, in: webView)
         return webView
     }
@@ -28,7 +30,7 @@ struct MirrorReadingPositionTests {
         try #require(try await webView.evaluateJavaScript(js) as? Double)
     }
 
-    /// Where a row is in the scroll area, after the scroll event the page reacts to.
+    /// Where a row is in the scroll area, once the page has reacted to scrolls.
     private func top(ofRow id: Int, in webView: WKWebView) async throws -> Double {
         try await number("""
             s.dispatchEvent(new Event('scroll'));
@@ -38,7 +40,7 @@ struct MirrorReadingPositionTests {
 
     /// Scrolls like a reader: the wheel event first, then the offset.
     private func read(at offset: Int, in webView: WKWebView) async throws {
-        _ = try await webView.evaluateJavaScript("s.dispatchEvent(new WheelEvent('wheel',{deltaY:-1}));s.scrollTop=\(offset)")
+        _ = try await webView.evaluateJavaScript("s.dispatchEvent(new WheelEvent('wheel',{deltaY:-1}));s.scrollTop=\(offset);s.dispatchEvent(new Event('scroll'))")
     }
 
     private func carry(from old: WKWebView, readAt offset: Int, to new: WKWebView) async throws {
@@ -63,6 +65,24 @@ struct MirrorReadingPositionTests {
         try await carry(from: old, readAt: 2030, to: new)
         try await grow(new, to: 100)
         #expect(try await top(ofRow: 22 - 1, in: new) == 70)
+    }
+
+    /// Near the end, a page of short rows cannot scroll far enough yet, and rests at its bottom until they grow.
+    @Test func aRowNearTheEndIsReachedOnceTheRowsHaveGrown() async throws {
+        let old = await page(Array(1...40), height: 100)
+        let new = await page(Array(1...40), height: 40)
+        try await carry(from: old, readAt: 3300, to: new)
+        try await Task.sleep(for: .milliseconds(700))
+        try await grow(new, to: 100)
+        #expect(try await top(ofRow: 34 - 1, in: new) == 0)
+    }
+
+    /// Blocks of one message can share its uuid, which then names no single row.
+    @Test func aUuidSharedByRowsIsPassedOver() async throws {
+        let old = await page(Array(1...40), height: 100) { "data-row-id='live\($0)' data-bookmark-uuid='u\($0)'" }
+        let new = await page(Array(1...40), height: 100) { "data-row-id='r\($0)' data-bookmark-uuid='u\($0 == 21 ? 22 : $0)'" }
+        try await carry(from: old, readAt: 2030, to: new)
+        #expect(try await top(ofRow: 23 - 1, in: new) == 170)
     }
 
     @Test func aTouchEndsTheHoldOnTheRow() async throws {

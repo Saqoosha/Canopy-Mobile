@@ -1,42 +1,41 @@
+import CryptoKit
 import Foundation
 
 /// Tells the page which kinds of rows no installed mod draws, so it draws them at once.
 ///
-/// The Mac names the kinds of rows its mods hook, and the page then asks how to draw each such row, four at a time,
+/// The Mac names the kinds of rows its mods hook, and the page then asks how to draw each such row, a few at a time,
 /// with a placeholder ("Waiting for your plugins…") in its place until the answer. Claude Code's own built-ins hook
-/// every tool call and change nothing (296 of 296 rows of one session came back as they were), so on a phone the
-/// whole cost was round trips: 21 s of placeholders 25 pt tall turning into rows of 200 pt under the reader, for 121
-/// rows at 300 ms a trip.
+/// every tool call and change nothing, so on a slow link each row was a placeholder for a round trip and then grew
+/// under the reader. The measurements are in AGENTS.md.
 ///
 /// `hookedByBuiltIns` in an answer speaks for the whole kind: with a mod that draws `Edit` rows only, the answer for a
 /// `Bash` row lost it too (checked on 2.1.358). So one question per kind settles every row of it. A kind an installed
 /// mod draws stays named, and its rows wait as before: such a mod may be there to hide text.
-///
-/// The answer still comes a second after the first rows are drawn. So the last one is remembered for each Mac and
-/// given to the page ahead of its rows, as the extension does with its own `engine_hooks_kept`.
 struct MirrorRowHooks {
-    /// The hooked names that stand for rows of the conversation; the rest (a pane, the band above the prompt) move no text.
+    /// The hooked names that are rows of the conversation.
     static let rowKinds: Set<String> = ["UserMessage", "AssistantMessage", "ToolUse", "ToolResult", "ToolGroup",
                                         "CommandOutput", "AgentRow"]
+    private static let idPrefix = "canopy-rows-"
 
     enum Verdict {
         case deliver
         /// Keep the frame back and send these questions to the Mac first.
         case hold(questions: [[String: Any]])
-        /// The frame answered a question of ours and is not for the page. `released` are the frames it was holding up.
-        case answered(released: [[String: Any]])
+        /// The frame answered a question of ours and is not for the page.
+        case consumed
+        /// Give the page these instead. `settled` is what to remember: the names now in force, once the Mac has
+        /// answered for all of them. `failed` are the kinds it gave no real answer for.
+        case release([[String: Any]], settled: [String]?, failed: [String])
     }
 
-    /// Frames that name hooked kinds, in order, until every question is answered.
+    /// Frames about the hooked names, in order, until every question is answered.
     private var waiting: [[String: Any]] = []
     /// The kind each open question is about, by request id.
-    private var asked: [String: String] = [:]
-    /// Kinds asked about since the last release, and those of them no installed mod draws.
+    private(set) var asked: [String: String] = [:]
+    /// Kinds asked about since the last release, those of them no installed mod draws, and those without a real answer.
     private var known: Set<String> = []
     private var idle: Set<String> = []
-
-    /// The row kinds an installed mod draws, once the Mac has said so for all of them.
-    private(set) var settled: [String]?
+    private var failed: [String] = []
 
     var isWaiting: Bool { !waiting.isEmpty }
 
@@ -44,19 +43,18 @@ struct MirrorRowHooks {
     mutating func admit(_ frame: [String: Any], channelId: String?) -> Verdict {
         guard let message = frame["message"] as? [String: Any] else { return .deliver }
         if message["type"] as? String == "response", let requestId = message["requestId"] as? String,
-           let kind = asked.removeValue(forKey: requestId) {
-            if Self.leavesRowsAlone(message["response"] as? [String: Any]) { idle.insert(kind) }
-            guard asked.isEmpty else { return .answered(released: []) }
-            let drawn = known.subtracting(idle).sorted()
-            let released = release()
-            settled = drawn
-            return .answered(released: released)
+           requestId.hasPrefix(Self.idPrefix) {
+            return answered(requestId, message["response"] as? [String: Any])
         }
-        guard let kinds = Self.names(in: message)?.filter(Self.rowKinds.contains) else { return .deliver }
-        if kinds.isEmpty, waiting.isEmpty { settled = [] }
+        guard let place = Self.place(of: message) else { return .deliver }
+        let names = (message[place.body] as? [String: Any])?[place.names] as? [String]
+        let kinds = names?.filter(Self.rowKinds.contains) ?? []
         // `engine_hooks_kept` belongs to no channel and carries an empty one.
         let own = (message["channelId"] as? String).flatMap { $0.isEmpty ? nil : $0 }
-        guard !kinds.isEmpty, let channel = own ?? channelId else { return .deliver }
+        guard isWaiting || !kinds.isEmpty, let channel = own ?? channelId else {
+            return kinds.isEmpty && place.isLive && names != nil ? .release([frame], settled: names, failed: []) : .deliver
+        }
+        // Behind an older one even with nothing to ask, or the older one would land on top of it.
         waiting.append(frame)
         return .hold(questions: kinds.filter { known.insert($0).inserted }.map { question(about: $0, on: channel) })
     }
@@ -68,39 +66,52 @@ struct MirrorRowHooks {
         return released
     }
 
+    private mutating func answered(_ requestId: String, _ answer: [String: Any]?) -> Verdict {
+        // One that comes after `release` has nothing left to settle.
+        guard let kind = asked.removeValue(forKey: requestId) else { return .consumed }
+        if answer?["type"] as? String != "engine_ui_render_response" {
+            failed.append(kind)
+        } else if answer?["hooked"] as? Bool == false
+            || (answer?["hookedByBuiltIns"] as? Bool == true && answer?["rewritten"] as? Bool != true) {
+            idle.insert(kind)
+        }
+        guard asked.isEmpty else { return .consumed }
+        let failed = failed
+        let released = release()
+        return .release(released, settled: failed.isEmpty ? Self.latestNames(in: released) : nil, failed: failed)
+    }
+
     private mutating func question(about kind: String, on channel: String) -> [String: Any] {
-        let id = "canopy-rows-\(UUID().uuidString)"
+        let id = Self.idPrefix + UUID().uuidString
         asked[id] = kind
         return ["type": "request", "requestId": id, "channelId": channel,
                 "request": ["type": "engine_ui_render", "component": kind, "instanceId": id, "props": [String: Any]()] as [String: Any]]
     }
 
-    private static func leavesRowsAlone(_ answer: [String: Any]?) -> Bool {
-        guard let answer, answer["type"] as? String == "engine_ui_render_response" else { return false }
-        return answer["hooked"] as? Bool == false
-            || (answer["hookedByBuiltIns"] as? Bool == true && answer["rewritten"] as? Bool != true)
-    }
-
     /// The frame that gives a page the remembered names before it draws a row.
     static func remembered(_ names: [String]) -> [String: Any] {
         ["type": "from-extension",
-         "message": ["type": "request", "channelId": "", "requestId": "canopy-rows-\(UUID().uuidString)",
+         "message": ["type": "request", "channelId": "", "requestId": idPrefix + UUID().uuidString,
                      "request": ["type": "engine_hooks_kept", "word": names] as [String: Any]] as [String: Any]]
     }
 
     /// Where a message carries the hooked names: the page's own question answered, the Mac's word that they changed,
-    /// or the names the extension kept from an earlier session.
-    private static func place(of message: [String: Any]) -> (body: String, names: String)? {
+    /// or the names the extension kept from an earlier session, which are not live.
+    private static func place(of message: [String: Any]) -> (body: String, names: String, isLive: Bool)? {
         let body = message["type"] as? String == "response" ? "response" : "request"
         switch (message[body] as? [String: Any])?["type"] as? String {
-        case "engine_ui_state_response", "engine_surface_state": return (body, "hooked")
-        case "engine_hooks_kept": return (body, "word")
+        case "engine_ui_state_response", "engine_surface_state": return (body, "hooked", true)
+        case "engine_hooks_kept": return (body, "word", false)
         default: return nil
         }
     }
 
-    private static func names(in message: [String: Any]) -> [String]? {
-        place(of: message).flatMap { (message[$0.body] as? [String: Any])?[$0.names] as? [String] }
+    private static func latestNames(in frames: [[String: Any]]) -> [String]? {
+        frames.reversed().lazy.compactMap { frame -> [String]? in
+            guard let message = frame["message"] as? [String: Any], let place = place(of: message), place.isLive
+            else { return nil }
+            return (message[place.body] as? [String: Any])?[place.names] as? [String]
+        }.first
     }
 
     private func withoutIdleKinds(_ frame: [String: Any]) -> [String: Any] {
@@ -115,18 +126,44 @@ struct MirrorRowHooks {
     }
 }
 
-/// The last settled answer of each Mac, kept across launches.
+/// The names last settled in each folder of each Mac, kept across launches, so a page can draw its first rows without
+/// waiting. The extension keeps its own `engine_hooks_kept` the same way: per workspace, and dropped when the plugin
+/// settings change, since a new mod may be there to hide text.
 enum MirrorRowHooksMemory {
     private static let key = "mirrorRowHooks"
 
-    static func names(for address: String, in defaults: UserDefaults = .standard) -> [String]? {
-        (defaults.dictionary(forKey: key) as? [String: [String]])?[address]
+    /// A folder on a Mac, with the plugins it had. Read from the answer to the page's `init`, which comes before any row.
+    struct Place: Equatable {
+        let folder: String
+        let plugins: String
+
+        init?(address: String, extensionVersion: String?, frame: [String: Any]) {
+            guard let response = (frame["message"] as? [String: Any])?["response"] as? [String: Any],
+                  response["type"] as? String == "init_response",
+                  let state = response["state"] as? [String: Any], let cwd = state["defaultCwd"] as? String,
+                  let settings = state["settings"] as? [String: Any]
+            else { return nil }
+            let picture: [String: Any] = [
+                "extension": extensionVersion ?? "",
+                "enabled": settings["enabledPlugins"] ?? [String: Any](),
+                "dirs": (settings["env"] as? [String: Any])?["CLAUDE_CODE_PLUGIN_DIRS"] ?? "",
+            ]
+            guard let data = try? JSONSerialization.data(withJSONObject: picture, options: .sortedKeys) else { return nil }
+            folder = "\(address) \(cwd)"
+            plugins = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+        }
     }
 
-    static func remember(_ names: [String], for address: String, in defaults: UserDefaults = .standard) {
-        var all = defaults.dictionary(forKey: key) as? [String: [String]] ?? [:]
-        guard all[address] != names else { return }
-        all[address] = names
+    static func names(at place: Place, in defaults: UserDefaults = .standard) -> [String]? {
+        guard let entry = defaults.dictionary(forKey: key)?[place.folder] as? [String: Any],
+              entry["plugins"] as? String == place.plugins else { return nil }
+        return entry["names"] as? [String]
+    }
+
+    static func remember(_ names: [String], at place: Place, in defaults: UserDefaults = .standard) {
+        guard self.names(at: place, in: defaults) != names else { return }
+        var all = defaults.dictionary(forKey: key) ?? [:]
+        all[place.folder] = ["plugins": place.plugins, "names": names] as [String: Any]
         defaults.set(all, forKey: key)
     }
 }

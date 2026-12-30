@@ -169,7 +169,8 @@ struct MirrorLiveContent: View {
         VStack(spacing: 0) {
             ZStack {
                 content
-                if let stalePage = model.stalePage {
+                // The failure view, or the caller's fallback, replaces it; the model keeps it for the next open.
+                if let stalePage = model.stalePage, model.failure == nil {
                     MirrorStalePageView(webView: stalePage.webView)
                         .allowsHitTesting(false)
                         // Taken here, so a tap meant for the old page does not land on the new one underneath.
@@ -198,47 +199,40 @@ struct MirrorLiveContent: View {
             keyboardShown = false
         }
             .task {
+                if let cacheKey { MirrorSessionCache.replaceOnScreen(with: model, key: cacheKey) }
                 // Read here, not in `init`: a reattach on the same screen builds this view before the one it
-                // replaces leaves and retires its page.
+                // replaces has retired its page.
                 // Only for a model that will start a link: one already connecting would not take it.
                 let stalePage = !model.isReusable && (model.link == nil || model.isClosed)
                     ? cacheKey.flatMap(MirrorSessionCache.takeStalePage(for:)) : nil
                 if MirrorSessionCache.claim(model) { NSLog("[MirrorSessionCache] took a parked session back") }
                 // Closed by the cache before this screen claimed it (evicted between `init` and here), or while
                 // the screen was covered and parked: attach afresh instead of showing a page with no link.
-                if model.isClosed { model = MirrorLiveModel() }
+                if model.isClosed {
+                    model = MirrorLiveModel()
+                    if let cacheKey { MirrorSessionCache.replaceOnScreen(with: model, key: cacheKey) }
+                }
                 model.start(target: target, sessionId: sessionId, open: open, key: key, stalePage: stalePage)
                 // A model from the cache is already attached, so `attachedCount` will not change; report it here.
                 if case .attached(let attached) = model.phase { onAttached?(attached) }
             }
+            // An attach that asked the Mac to resume gets its key only once it is attached.
+            .onChange(of: cacheKey) { _, key in
+                if let key { MirrorSessionCache.replaceOnScreen(with: model, key: key) }
+            }
             .onDisappear {
                 if let cacheKey {
-                    // Never drawn by the new page: the next open shows it again.
-                    if let stalePage = model.takeStalePage() { MirrorSessionCache.keepStalePage(stalePage, for: cacheKey) }
                     MirrorSessionCache.park(model, key: cacheKey)
                 } else {
                     model.close()
                 }
             }
-            .task(id: model.transcriptDelivered) {
-                guard model.transcriptDelivered, model.stalePage != nil else { return }
-                await model.page.waitUntilDrawn()
-                guard !Task.isCancelled else { return }
-                _ = model.takeStalePage()
-            }
-            // A Mac that answers the page's transcript some other way never reports it delivered.
             .task(id: model.attachedCount) {
-                guard model.attachedCount > 0, model.stalePage != nil else { return }
-                try? await Task.sleep(for: .seconds(5))
-                guard !Task.isCancelled else { return }
-                _ = model.takeStalePage()
+                guard model.attachedCount > 0 else { return }
+                await replaceStalePage()
             }
             .onChange(of: model.failure) { _, reason in
                 guard let reason else { return }
-                // The failure view, or the caller's fallback, replaces the stale page; it stays kept for the next open.
-                if let cacheKey, let stalePage = model.takeStalePage() {
-                    MirrorSessionCache.keepStalePage(stalePage, for: cacheKey)
-                }
                 // The notice is read here, at the drop, so it cannot lose a race with it.
                 if !model.refused, retryDrop?(model.restartAnnounced) == true { return }
                 if !model.refused, let kind = model.failureKind, retryStall?(kind) == true { return }
@@ -250,6 +244,16 @@ struct MirrorLiveContent: View {
             .overlay(alignment: .top) { MirrorFileOverlay(files: model.files) }
             .quickLookPreview(Bindable(model.files).received)
 
+    }
+
+    /// Uncovers the new page once it has drawn, at the place the reader had in the stale one.
+    private func replaceStalePage() async {
+        guard model.stalePage != nil else { return }
+        await model.page.waitUntilDrawn()
+        guard !Task.isCancelled, let stalePage = model.stalePage else { return }
+        await model.page.takeReadingPosition(from: stalePage)
+        guard !Task.isCancelled else { return }
+        _ = model.takeStalePage()
     }
 
     @ViewBuilder

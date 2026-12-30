@@ -28,6 +28,11 @@ enum MirrorSessionCache {
         let sessionId: String
     }
 
+    private struct OnScreen {
+        weak var model: MirrorLiveModel?
+    }
+
+    private static var onScreen: [Key: OnScreen] = [:]
     private static var parked: [Entry] = []
     private static var stale: [StalePage] = []
     static let staleLifetime: Duration = .seconds(1800)
@@ -45,6 +50,14 @@ enum MirrorSessionCache {
     /// discard it, so the screen claims the model in `claim` once it is actually on screen.
     static func model(for key: Key) -> MirrorLiveModel? {
         parked.first { $0.key == key && $0.model.isReusable }?.model
+    }
+
+    /// Notes `model` as the one on screen for `key`, and retires a failed one it replaces, so its page can be taken.
+    /// A reattach on the return from the background starts about 20 ms before the view it replaces leaves; without
+    /// this it found no page, and reloaded everything instead of resuming (iOS 27.0).
+    static func replaceOnScreen(with model: MirrorLiveModel, key: Key) {
+        if let old = onScreen[key]?.model, old !== model, !old.isReusable { retire(old, key: key) }
+        onScreen[key] = OnScreen(model: model)
     }
 
     /// Takes the stale page for `key` out of the cache.
@@ -83,6 +96,7 @@ enum MirrorSessionCache {
     static func park(_ model: MirrorLiveModel, key: Key) {
         let epoch = model.cacheEpoch
         claim(model)
+        if onScreen[key]?.model === model { onScreen[key] = nil }
         // On screen across a trip to the background: its socket may be dead without the app having heard yet.
         guard model.isReusable, epoch == backgroundCount else {
             retire(model, key: key)
@@ -102,9 +116,12 @@ enum MirrorSessionCache {
         while parked.count > limit { evict(parked[0].model, reason: "over the limit") }
     }
 
-    /// Closes a model, keeping its drawn page as the stale page for `key`.
+    /// Closes a model, keeping its drawn page as the stale page for `key`. A page still covering the model's own is
+    /// the one to keep: it holds the reader's place, and the model's own was never uncovered.
     static func retire(_ model: MirrorLiveModel, key: Key) {
-        if let page = model.retire() { keepStalePage(page, for: key) }
+        let covering = model.takeStalePage()
+        let own = model.retire()
+        if let page = covering ?? own { keepStalePage(page, for: key) }
     }
 
     /// `keepPage` false: a newer page of the same session is parked, and this one would only be shown instead of it.

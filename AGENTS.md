@@ -219,6 +219,30 @@ R=$(osascript -e 'tell application "System Events" to tell process "iPhone Mirro
 
 **対策**: `MirrorLink.stalledBeforeAttach`（TCP は Mac に繋がった、そのあとネットワーク由来で失敗した、attach への応答は来ていない）のときだけ、`LiveFirstConversation` が自動で再 attach する。再試行が始まったあとは、TCP が繋がらなかった回も続行する（Tailscale が経路を張り直している最中にあたる）。`MirrorStall.budget`（90 秒）は最初の失敗から数えるので、タップから諦めるまでは最大で約 2 分（1 回の試行は接続待ち 10 秒 + 応答待ち 10 秒で最長 20 秒、それが最初と最後に付く）。再試行の判断は `[stall]` の NSLog に出る。TCP が繋がらない失敗（Mac がスリープ中、tailnet にいない）は対象外で、今までどおり約 10 秒でオフライン表示に落ちる —— 1 分で治る種類の障害ではないため。バックグラウンド中に落ちたものも対象外で、既存の `BackgroundReturn` が前面復帰時に繋ぎ直す。Mac が拒否したもの（`attach_error`）と、attach 後の切断も対象外。後者には既存の `BackgroundReturn` がある。**Open on Mac の `MirrorLiveView` は対象外**: 最初の attach は `open: .new` で、今回の形では Mac がセッションを開始済みなので、繰り返すと Mac にセッションが二重にできうる。
 
+### 遅い回線でライブ画面の読んでいた位置が飛ぶ問題
+
+**症状**: 回線が遅いと、ログを読んでいる途中で画面の位置が変わる。飛び方は 2 つある。
+
+1. **ページの作り直しで末尾に戻る。** Mac が resume を断ると（または電話が `since` を送れないと）、ページはゼロから作り直され、新しいページは末尾で開く。古いページは、新しいページに行が描けるまで「Updating…」付きで上に載っている。**直し方**: 外す直前に `MirrorReadingPosition` が古いページの行の ID（`data-row-id` / `data-bookmark-uuid`）と位置を読み、新しいページで同じ行を同じ位置に置く。基準は画面の中で始まる最初の行。上端で切れている行は、新しいページで後から伸びると、そのぶん（実測 21 px）下の文章がずれる。その行が無ければ下の行、上の行の順に探す。電話に届くのは最後の 10 ターンだけなので、それより古い所を読んでいたときは新しいページの先頭になる
+   - 置いたあとも、行が伸びるたびに同じ位置へ置き直す（触れるまで、最長 30 秒）。作り直した直後の行は背が低く、本来は画面の外にある行が基準の行より上に入り込んで、画面の中で伸びる。WebKit の補正は上端が基準なので、これには効かない（230 px ずれた）
+   - **固定秒数で外さない。** 毎秒 60 KB では最初の行まで 12 秒かかり、5 秒で外すと空白が見えた。ページの状態で決める（`loadingState_` か空の `#root` なら待つ。行でも読み込み中でもないものが 5 秒続いたら外す。空の会話やサインイン。読み込みが終わらないページは 60 秒で外す）
+   - **覆っている古いページは、外すまで捨てない。** その間に切断や画面を離れることがあると、次に開いたときにまた使う（`MirrorSessionCache.retire`）
+   - **ライブで届いた文章の行は `data-row-id` が `msg_…:0`、再読み込みでは uuid になる。** `data-bookmark-uuid` は両方で transcript の uuid と同じ（27 行で確認）。だから両方で探す
+   - **ロックして戻る経路では、新しい画面の `.task` が古い画面の `onDisappear` より約 20 ms 先に走る**（iOS 27.0）。古い画面が保存する前に取りに行くので、古いページも resume の起点も見つからず、毎回まるごと読み直していた。`MirrorSessionCache.replaceOnScreen` が、置き換えられる側を先に retire する
+   - 対象は `LiveFirstConversation` だけ。Open on Mac の `MirrorLiveView` は古いページを持たないので末尾に戻る
+2. **慣性スクロール中に文章が飛ぶ。** mod が描きうる行は、描かれたあとに `engine_ui_render` を 1 行ずつ Mac に頼み、返事が来ると高さが変わる（31 → 178 px など。遅い回線では何秒も続く）。サムネイルも同じ。WebKit は上の行が伸びると `scrollTop` を補正する（`overflow-anchor`。iOS 27.0 で有効を確認）ので、止まっていれば文章は動かない。**慣性中は次のフレームで慣性側が位置を上書きして、補正が消える。** **直し方**: `MirrorScrollHold` が、スクロール中（`canopyScroll` で JS が知らせる）はこの返事と `img/` のアセットだけを待たせ、止まってから流す。上限は 10 秒。返事を待たせたまま離れたページは resume しない（流した返事へのページの次の依頼が、もう届かないため）
+
+注入 JS がページをスクロールするときは、**毎回、先に `wheel` イベントを出す**（Mac のスクリプトが入力とみなすのは 500 ms だけ）。**WebKit では、JS で作った `wheel` も本当に `deltaY` ぶんスクロールする**ので、`cancelable` にして取り消す（`__canopyMarkUserScroll`）。出さないと、Mac の `ScrollPreserveScript` が末尾から上への移動を「レイアウトのせい」とみなして末尾に戻す。extension は、高さが変わった回のスクロールを無視して末尾を追い続ける。
+
+**ページ側で `requestAnimationFrame` を待つ JS には、必ず `setTimeout` の逃げ道を付ける。** 画面に出ていない webview では呼ばれず、`callAsyncJavaScript` が返らない（テストが 45 分固まって見つかった）。
+
+**再現の仕方**: 自分の Mac の daemon は Unix ソケット（`~/Library/Application Support/Canopy/daemon-sh.saqoo.Canopy.sock`）でも同じミラーのプロトコルを受け、同じユーザーなら password を見ない。127.0.0.1 の TCP からここへ中継して帯域と遅延を絞る proxy を書き、`SIMCTL_CHILD_CANOPY_MIRROR_ATTACH=127.0.0.1:<port>/<resumeId>` と `SIMCTL_CHILD_CANOPY_MIRROR_TOKEN=<使い捨ての値>` で起動したシミュレータをつなぐ。
+
+- **proxy は、1 行目がその token を持つ `attach` でない接続を全部切る。** ソケットは `hello` や `list_recents` も password なしで受けるので、素通しにすると同じ Mac の誰でも使える
+- attach から `compress` を外す。外さないと `attach_ok` が `Z` フレームで来て書き換えられない。外せば `userScripts` に計測用の JS を足せて、アプリを変えずに測れる
+- この起動方法は `MirrorLiveView` なので、症状 1 は通らない。症状 1 は `.live` の行き先を一時的に `LiveFirstConversation` に変えて測った
+- 初回は通知の許可ダイアログがタッチを全部奪う。アプリを消すとアセットのキャッシュも消えるので、遅い回線の前に速い回線で 1 回つなぐ
+
 ### ライブ画面に注入する JS が当てにしているページの形
 
 `MirrorWebView` の user script は extension のページの中身に依存する。クラス名はハッシュ付きなので前方一致（`[class*=header_]`）で引く。
@@ -483,7 +507,7 @@ git rebase origin/main --update-refs
 
 | | |
 |---|---|
-| Swift テスト | 342（CI の床に合わせた値） |
+| Swift テスト | 375（CI の床に合わせた値） |
 | worker テスト | 137（2026-09-11 実測） |
 | `relay-event-probe.mjs` | 12 チェック全 PASS |
 | DO の append 1 件 | 248 rows_read（3 つの上限すべて満杯、2026-09-11 実測）/ 210（生きているセッション 1 本） |

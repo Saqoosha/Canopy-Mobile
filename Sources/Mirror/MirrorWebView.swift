@@ -13,6 +13,8 @@ final class MirrorAssetSchemeHandler: NSObject, WKURLSchemeHandler {
 
     /// Set when the pooled webview is handed to an attach; nil while it waits in the pool.
     weak var link: MirrorLink?
+    /// The attached page's hold on what changes row heights; a thumbnail waits in it.
+    weak var hold: MirrorScrollHold?
     var entryHTML = ""
     var cache: MirrorAssetCache?
     private var live: Set<ObjectIdentifier> = []
@@ -27,7 +29,7 @@ final class MirrorAssetSchemeHandler: NSObject, WKURLSchemeHandler {
         }
         let path = String(url.path.drop { $0 == "/" })
         if let cached = cache?.load(path: path) {
-            finish(task, key: key, data: cached.data, mime: cached.mime, url: url)
+            answer(path) { self.finish(task, key: key, data: cached.data, mime: cached.mime, url: url) }
             return
         }
         Task { @MainActor in
@@ -35,13 +37,17 @@ final class MirrorAssetSchemeHandler: NSObject, WKURLSchemeHandler {
                 guard let link else { throw MirrorLink.AssetError.closed }
                 let asset = try await link.requestAsset(path: path)
                 cache?.store(path: path, data: asset.data, mime: asset.mime)
-                finish(task, key: key, data: asset.data, mime: asset.mime, url: url)
+                answer(path) { self.finish(task, key: key, data: asset.data, mime: asset.mime, url: url) }
             } catch {
                 logger.error("asset \(path, privacy: .public) failed: \(error.localizedDescription, privacy: .public)")
                 guard live.remove(key) != nil else { return }
                 task.didFailWithError(error)
             }
         }
+    }
+
+    private func answer(_ path: String, _ finish: @escaping () -> Void) {
+        if let hold, MirrorScrollHold.canWait(assetPath: path) { hold.run(finish) } else { finish() }
     }
 
     func webView(_ webView: WKWebView, stop task: any WKURLSchemeTask) {
@@ -77,8 +83,11 @@ final class MirrorPage {
 
     /// Unhooks the page like `close` but hands back its webview, still showing the last conversation it drew.
     func retire() -> RetiredMirrorPage? {
+        // Held frames reach the page only now, and what it asks for in reply is lost, so it cannot be resumed.
+        let wasHolding = coordinator?.hold.holdsFrames == true
+        coordinator?.hold.release()
         // Frames still queued, or a reload since it loaded, mean the page does not hold what its link counted.
-        let intact = coordinator.map { $0.pageIsReady && $0.queued.isEmpty && !$0.reloaded } ?? false
+        let intact = coordinator.map { $0.pageIsReady && $0.queued.isEmpty && !$0.reloaded && !wasHolding } ?? false
         let kept = webView.map { RetiredMirrorPage(webView: $0, handler: handler, proxy: proxy, intact: intact) }
         if let webView {
             for name in MirrorWebView.handlerNames {
@@ -89,6 +98,7 @@ final class MirrorPage {
         coordinator?.deliver = nil
         coordinator?.queued = []
         handler?.link = nil
+        handler?.hold = nil
         webView = nil
         coordinator = nil
         handler = nil
@@ -101,6 +111,7 @@ final class MirrorPage {
         guard webView == nil, let handler = retired.handler, let proxy = retired.proxy else { return }
         let coordinator = MirrorWebView.Coordinator(link: link, pageIsReady: true)
         handler.link = link
+        handler.hold = coordinator.hold
         proxy.target = coordinator
         let ucc = retired.webView.configuration.userContentController
         for name in MirrorWebView.handlerNames { ucc.add(proxy, name: name) }
@@ -112,16 +123,57 @@ final class MirrorPage {
         self.proxy = proxy
     }
 
-    /// Waits until the drawn conversation stops growing: two equal heights 150 ms apart, or 3 s at most.
+    /// Waits until this page can be shown in place of the one covering it; see `waitUntilDrawn(_:)`.
     func waitUntilDrawn() async {
-        var last = -1
-        for _ in 0..<20 {
-            try? await Task.sleep(for: .milliseconds(150))
-            guard let webView, let height = try? await webView.evaluateJavaScript(
-                "window.__canopyConversationHeight?.() ?? 0") as? Int else { return }
-            if height > 0, height == last { return }
-            last = height
+        // The webview is made once the attached phase is drawn, a moment after the attach is reported.
+        while webView == nil {
+            try? await Task.sleep(for: .milliseconds(50))
+            if Task.isCancelled { return }
         }
+        if let webView { await Self.waitUntilDrawn(webView) }
+    }
+
+    /// Returns once the conversation is drawn and stops growing (two equal heights 150 ms apart, or 3 s of growth), or
+    /// once the page has shown something else for `patience`: an empty conversation, a sign-in step. A page still
+    /// loading is waited for up to `limit`: uncovering it early shows a blank screen on a slow link, and one whose
+    /// script never arrives would stay covered for good.
+    static func waitUntilDrawn(_ webView: WKWebView, patience: Duration = .seconds(5),
+                               limit: Duration = .seconds(60)) async {
+        let start = ContinuousClock.now
+        var last = 0
+        var growing = 0
+        var settledSince: ContinuousClock.Instant?
+        while growing < 20, ContinuousClock.now - start < limit {
+            try? await Task.sleep(for: .milliseconds(150))
+            if Task.isCancelled { return }
+            // An error is a page being replaced (a web content crash reloads it), so it counts as loading.
+            switch (try? await webView.evaluateJavaScript(pageState)) as? Int ?? 0 {
+            case 0:
+                settledSince = nil
+            case ..<0:
+                let since = settledSince ?? ContinuousClock.now
+                settledSince = since
+                if ContinuousClock.now - since >= patience { return }
+            case let height:
+                if height == last { return }
+                last = height
+                growing += 1
+            }
+        }
+    }
+
+    /// The conversation's height once a row is drawn, 0 while the page loads, -1 when it shows something else.
+    private static let pageState = """
+    (() => {
+      if (document.querySelector('[data-transcript-message]')) return window.__canopyConversationHeight?.() ?? 1;
+      return document.querySelector('[class*=loadingState_]') || !document.getElementById('root')?.childElementCount ? 0 : -1;
+    })()
+    """
+
+    /// Puts this page where the reader was in `stale`, the page it is about to replace.
+    func takeReadingPosition(from stale: RetiredMirrorPage) async {
+        guard let webView, let position = await MirrorReadingPosition(of: stale.webView) else { return }
+        await position.restore(in: webView)
     }
 }
 
@@ -135,7 +187,7 @@ struct RetiredMirrorPage {
     /// Where its link left it, set by its model; read through `resumePoint`.
     var linkPoint: MirrorResumePoint? = nil
 
-    fileprivate init(webView: WKWebView, handler: MirrorAssetSchemeHandler?, proxy: WeakMessageProxy?, intact: Bool) {
+    init(webView: WKWebView, handler: MirrorAssetSchemeHandler?, proxy: WeakMessageProxy?, intact: Bool) {
         self.webView = webView
         self.handler = handler
         self.proxy = proxy
@@ -177,7 +229,7 @@ struct MirrorWebView: UIViewRepresentable {
     /// Collapses the page's own title row, for screens whose navigation bar tracks the session's title.
     var hidesHeader = false
 
-    static let handlerNames = ["vscodeHost", "consoleLog", "canopyLink", "canopyInputWidth", "canopySignIn"]
+    static let handlerNames = ["vscodeHost", "consoleLog", "canopyLink", "canopyInputWidth", "canopySignIn", "canopyScroll"]
 
     /// Opens `url` in an in-app Safari sheet over the page, so the app stays in the foreground:
     /// a trip to Safari closes the socket and the return rebuilds the page, losing its code field.
@@ -229,6 +281,7 @@ struct MirrorWebView: UIViewRepresentable {
         if let kept = page.webView { return kept }
         let prepared = MirrorWebViewPool.take()
         prepared.handler.link = link
+        prepared.handler.hold = context.coordinator.hold
         prepared.handler.entryHTML = attached.html
         prepared.handler.cache = MirrorAssetCache(version: attached.extensionVersion)
         prepared.proxy.target = context.coordinator
@@ -264,7 +317,7 @@ struct MirrorWebView: UIViewRepresentable {
     }
 
     /// Routes `link`'s frames into the page.
-    fileprivate static func connect(_ link: MirrorLink, to webView: WKWebView, coordinator: Coordinator) {
+    static func connect(_ link: MirrorLink, to webView: WKWebView, coordinator: Coordinator) {
         link.onFrame = { [weak webView, weak coordinator] line in
             // The page cannot receive a postMessage until its own scripts run; frames that
             // arrive first wait for didFinish. Weak, or the coordinator's own `deliver`
@@ -274,15 +327,23 @@ struct MirrorWebView: UIViewRepresentable {
                 coordinator.queued.append(line)
                 return
             }
-            // As a string literal, not source: JSON allows U+2028/2029 where JavaScript source does not.
-            guard let literal = try? JSONSerialization.data(withJSONObject: [line]),
-                  let array = String(data: literal, encoding: .utf8)
-            else { return }
-            webView?.evaluateJavaScript("window.postMessage(JSON.parse(\(array)[0]),'*')") { _, error in
-                if let error { logger.error("deliver failed: \(error.localizedDescription, privacy: .public)") }
+            if coordinator.hold.isScrolling, MirrorScrollHold.canWait(frame: line) {
+                coordinator.hold.run(isFrame: true) { post(line, to: webView) }
+            } else {
+                post(line, to: webView)
             }
         }
         coordinator.deliver = link.onFrame
+    }
+
+    private static func post(_ line: String, to webView: WKWebView?) {
+        // As a string literal, not source: JSON allows U+2028/2029 where JavaScript source does not.
+        guard let literal = try? JSONSerialization.data(withJSONObject: [line]),
+              let array = String(data: literal, encoding: .utf8)
+        else { return }
+        webView?.evaluateJavaScript("window.postMessage(JSON.parse(\(array)[0]),'*')") { _, error in
+            if let error { logger.error("deliver failed: \(error.localizedDescription, privacy: .public)") }
+        }
     }
 
     fileprivate static func sendWithReturnScript(_ on: Bool) -> String {
@@ -295,6 +356,7 @@ struct MirrorWebView: UIViewRepresentable {
         /// Frames that arrived before the page could receive them, in the order the Mac sent them.
         var queued: [String] = []
         private(set) var pageIsReady = false
+        let hold = MirrorScrollHold()
         /// Nil until applied, so an adopted page gets the current setting on its first update.
         var sendWithReturn: Bool?
         var deliver: ((String) -> Void)?
@@ -308,7 +370,8 @@ struct MirrorWebView: UIViewRepresentable {
 
         func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
             // A reload after a web content crash starts an empty page again; frames must wait for it too.
-            if pageIsReady { reloaded = true }
+            // The old document's scroll went with it.
+            if pageIsReady { reloaded = true; hold.release() }
             pageIsReady = false
         }
 
@@ -347,6 +410,10 @@ struct MirrorWebView: UIViewRepresentable {
                 if message.frameInfo.isMainFrame, let text = message.body as? String,
                    let url = link?.signInPageToReopen(text) {
                     MirrorWebView.presentSignInPage(url, over: message.webView)
+                }
+            case "canopyScroll":
+                if message.frameInfo.isMainFrame, let scrolling = message.body as? Bool {
+                    hold.scrollingChanged(to: scrolling)
                 }
             case "canopyLink":
                 if let text = message.body as? String, let url = URL(string: text), ["http", "https"].contains(url.scheme?.lowercased()) {
@@ -489,14 +556,17 @@ enum MirrorWebViewPool {
         // Used by `MirrorPageWebView` when the page leaves and re-enters the window: a scroll area
         // within 8 px of its bottom goes back to its bottom, any other to where it was. Re-applied when
         // those areas resize, for a second or until a touch. Also the status bar tap: the tallest
-        // scroll area (currently the conversation) goes to its top.
+        // scroll area (currently the conversation) goes to its top. It is marked as the user's scroll;
+        // see `MirrorReadingPosition.script`.
         ucc.addUserScript(WKUserScript(
             source: """
-            (()=>{let saved=[];window.__canopySaveScroll=()=>{saved=[...document.querySelectorAll('*')].filter(e=>e.scrollHeight>e.clientHeight+1&&/auto|scroll/.test(getComputedStyle(e).overflowY)).map(e=>({e,top:e.scrollTop,bottom:e.scrollHeight-e.scrollTop-e.clientHeight<8}))};window.__canopyRestoreScroll=()=>{const live=saved.filter(s=>s.e.isConnected);const apply=()=>live.forEach(s=>{s.e.scrollTop=s.bottom?s.e.scrollHeight:s.top});apply();const ro=new ResizeObserver(apply);live.forEach(s=>ro.observe(s.e));const stop=()=>{ro.disconnect();clearTimeout(t);removeEventListener('touchstart',stop,true)};const t=setTimeout(stop,1000);addEventListener('touchstart',stop,true)};window.__canopyScrollToTop=()=>{conversation()?.scrollTo({top:0,behavior:'smooth'})};window.__canopyConversationHeight=()=>conversation()?.scrollHeight??document.body.scrollHeight;function conversation(){return [...document.querySelectorAll('*')].filter(e=>e.scrollHeight>e.clientHeight+1&&/auto|scroll/.test(getComputedStyle(e).overflowY)).sort((a,b)=>b.clientHeight-a.clientHeight)[0]}})()
+            (()=>{let saved=[];window.__canopySaveScroll=()=>{saved=[...document.querySelectorAll('*')].filter(e=>e.scrollHeight>e.clientHeight+1&&/auto|scroll/.test(getComputedStyle(e).overflowY)).map(e=>({e,top:e.scrollTop,bottom:e.scrollHeight-e.scrollTop-e.clientHeight<8}))};window.__canopyRestoreScroll=()=>{const live=saved.filter(s=>s.e.isConnected);const apply=()=>live.forEach(s=>{s.e.scrollTop=s.bottom?s.e.scrollHeight:s.top});apply();const ro=new ResizeObserver(apply);live.forEach(s=>ro.observe(s.e));const stop=()=>{ro.disconnect();clearTimeout(t);removeEventListener('touchstart',stop,true)};const t=setTimeout(stop,1000);addEventListener('touchstart',stop,true)};window.__canopyScrollToTop=()=>{const c=conversation();if(!c)return;window.__canopyMarkUserScroll?.(c);c.scrollTo({top:0,behavior:'smooth'})};window.__canopyConversationHeight=()=>conversation()?.scrollHeight??document.body.scrollHeight;function conversation(){return [...document.querySelectorAll('*')].filter(e=>e.scrollHeight>e.clientHeight+1&&/auto|scroll/.test(getComputedStyle(e).overflowY)).sort((a,b)=>b.clientHeight-a.clientHeight)[0]}})()
             """,
             injectionTime: .atDocumentEnd,
             forMainFrameOnly: true
         ))
+        ucc.addUserScript(WKUserScript(source: MirrorScrollHold.activityScript, injectionTime: .atDocumentStart, forMainFrameOnly: true))
+        ucc.addUserScript(WKUserScript(source: MirrorReadingPosition.script, injectionTime: .atDocumentEnd, forMainFrameOnly: true))
         let proxy = WeakMessageProxy()
         for name in MirrorWebView.handlerNames {
             ucc.add(proxy, name: name)

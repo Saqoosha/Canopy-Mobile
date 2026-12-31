@@ -97,12 +97,23 @@ final class MirrorLink {
     /// Every prompt the page draws passes here; see `MirrorDialogGate`.
     private var dialogs = MirrorDialogGate()
     private var signIn = MirrorSignIn()
+    private(set) var rowHooks = MirrorRowHooks()
+    private var rowHooksDeadline: Task<Void, Never>?
+    private let rowHooksLimit: Duration
+    /// Where the answers of `rowHooks` are remembered; nil until the page's `init` is answered, and on a resumed page.
+    private var rowHooksPlace: MirrorRowHooksMemory.Place?
+    private let defaults: UserDefaults
+    private let address: String
+    private var extensionVersion: String?
     /// Where this link's page stands, for the next link to resume from; nil when it cannot.
-    var resumePoint: MirrorResumePoint? { tracker.point }
+    var resumePoint: MirrorResumePoint? { rowHooks.isWaiting ? nil : tracker.point }
 
     init(host: String, port: UInt16, sessionId: String, token: String, open: OpenRequest? = nil, key: String? = nil,
-         resumeFrom: MirrorResumePoint? = nil) {
+         resumeFrom: MirrorResumePoint? = nil, rowHooksLimit: Duration = .seconds(5), defaults: UserDefaults = .standard) {
         self.sessionId = sessionId
+        self.rowHooksLimit = rowHooksLimit
+        self.defaults = defaults
+        address = "\(host):\(port)"
         self.token = token
         self.open = open
         self.key = key
@@ -176,6 +187,7 @@ final class MirrorLink {
         closed = true
         waitingDeadline?.cancel()
         prefetchFallback?.cancel()
+        rowHooksDeadline?.cancel()
         framesBehindPrefetch = []
         connection.cancel()
         failPendingAssets()
@@ -192,6 +204,10 @@ final class MirrorLink {
         tracker.noteSent(object)
         dialogs.noteSent(object)
         signIn.noteSent(object)
+        write(object)
+    }
+
+    private func write(_ object: [String: Any]) {
         guard !closed, !failed, let data = try? JSONSerialization.data(withJSONObject: object) else { return }
         connection.send(content: data + Data([0x0A]), completion: .contentProcessed { error in
             if let error {
@@ -239,7 +255,7 @@ final class MirrorLink {
         prefetched = nil
         message["requestId"] = requestId
         frame["message"] = message
-        // Rewritten before the one encode below, so `emit` passes it unchanged.
+        // Rewritten before the one encode below, so `hand` passes it unchanged.
         if dialogs.admit(&frame) == .rewritten { logger.notice("turned off the page's replay of an unanswered question") }
         guard let data = try? JSONSerialization.data(withJSONObject: frame) else { return }
         emit(data, frame)
@@ -255,8 +271,59 @@ final class MirrorLink {
         for line in waiting { emit(line, try? JSONSerialization.jsonObject(with: line) as? [String: Any]) }
     }
 
-    /// One frame into the page, counted toward the resume point.
+    /// One frame toward the page, unless it has to wait for, or is, the answer to a question of `rowHooks`.
     private func emit(_ line: Data, _ object: [String: Any]?) {
+        guard let object else { return hand(line, nil) }
+        switch rowHooks.admit(object, channelId: tracker.channelId) {
+        case .deliver:
+            hand(line, object)
+        case .hold(let questions):
+            // Not through `send`: the page is not waiting on these, so they must not count against its resume.
+            questions.forEach(write)
+            guard rowHooksDeadline == nil else { return }
+            rowHooksDeadline = Task { [weak self, rowHooksLimit] in
+                try? await Task.sleep(for: rowHooksLimit)
+                guard !Task.isCancelled, let self else { return }
+                let kinds = self.rowHooks.asked.values.sorted().joined(separator: ", ")
+                logger.error("the Mac did not say who draws \(kinds, privacy: .public) rows; the page asks for each")
+                self.handReleased(self.rowHooks.release())
+            }
+        case .consumed:
+            tracker.noteDelivered(object)
+        case .release(let frames, let settled, let failed):
+            tracker.noteDelivered(object)
+            if let settled, let rowHooksPlace {
+                MirrorRowHooksMemory.remember(settled, at: rowHooksPlace, in: defaults)
+            }
+            if !failed.isEmpty {
+                logger.error("no answer to who draws \(failed.joined(separator: ", "), privacy: .public) rows; the page asks for each")
+            }
+            handReleased(frames)
+        }
+    }
+
+    private func handReleased(_ frames: [[String: Any]]) {
+        rowHooksDeadline?.cancel()
+        rowHooksDeadline = nil
+        for frame in frames {
+            guard let line = try? JSONSerialization.data(withJSONObject: frame) else {
+                logger.error("could not re-encode a frame that names hooked rows; dropped")
+                continue
+            }
+            hand(line, frame)
+        }
+    }
+
+    /// One frame into the page, counted toward the resume point.
+    private func hand(_ line: Data, _ object: [String: Any]?) {
+        if rowHooksPlace == nil, let object,
+           let place = MirrorRowHooksMemory.Place(address: address, extensionVersion: extensionVersion, frame: object) {
+            rowHooksPlace = place
+            if let names = MirrorRowHooksMemory.names(at: place, in: defaults),
+               let frame = try? JSONSerialization.data(withJSONObject: MirrorRowHooks.remembered(names)) {
+                onFrame?(String(decoding: frame, as: UTF8.self))
+            }
+        }
         var line = line
         if var object {
             switch dialogs.admit(&object) {
@@ -388,6 +455,7 @@ final class MirrorLink {
             }
             prefetchId = (object["prefetchedSessionRequestId"] as? String).flatMap { $0.isEmpty ? nil : $0 }
             let version = (object["extensionVersion"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+            extensionVersion = version
             logger.notice("attach_ok with \(scripts.count) user scripts, extension \(version ?? "unknown", privacy: .public)")
             let nonEmpty = { (key: String) in (object[key] as? String).flatMap { $0.isEmpty ? nil : $0 } }
             pageSessionId = nonEmpty("sessionId")
@@ -486,6 +554,7 @@ final class MirrorLink {
         failedOnNetwork = network
         waitingDeadline?.cancel()
         prefetchFallback?.cancel()
+        rowHooksDeadline?.cancel()
         logger.error("\(reason, privacy: .public)")
         connection.cancel()
         failPendingAssets()

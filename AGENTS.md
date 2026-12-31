@@ -190,7 +190,7 @@ R=$(osascript -e 'tell application "System Events" to tell process "iPhone Mirro
 
 **原因**: Mac は request を 1 回しか送っていない。2 つ目は extension の webview 自身が描く。transcript 応答の `liveInOtherSurface` が `false` で、transcript の末尾に結果の無い `AskUserQuestion` があると、webview は `maybeReplayUnansweredQuestion` でローカルの複製を出す。この複製は `requestId` を持たないので、`cancel_request` でもツール結果でも消えない。答えると response ではなく「Answering your earlier question …」というユーザーターンが送られる。Canopy は extension の webview を 1 つにまとめて全サーフェスを載せているので、extension から見て他のサーフェスが無く、毎回 `false` になる。一方 Mac はページの `launch_claude` で未回答の request を全部送り直す（Canopy `ShimProcess` の `outstandingDialogRequests`）。だから新しくページを開くたびに 2 つ出る。webview は request を `requestId` で重複排除しない。
 
-**修正**: `MirrorDialogGate`（`MirrorLink.emit` の中、ページに入るフレームが全部通る 1 か所）で、`liveInOtherSurface: false` を `true` に書き換える。ついでに、同じ (`requestId`, `channelId`) への 2 回目の `tool_permission_request` / `user_dialog_request` を落とす（`channelId` が無いものは落とさない）。チャンネル id は `launchClaude` のたびに乱数で採番されるので、再起動したページへの送り直しは通る。代償として、CLI が動いていないセッションでは Mac が `launch_claude` を転送するだけで送り直す request が無いので、transcript に残った未回答の質問は電話に出なくなる。attach_ok はどちらの場合かを言わないので電話では見分けられない。正しい直し場所は Mac 側で、`liveChannelOpen` のときだけ `liveInOtherSurface` を `true` にし、**同時に電話側の書き換えを外せば**この代償は消える（電話が `false` を書き換え続けると、Mac 側の区別が届かない）。
+**修正**: `MirrorDialogGate`（`MirrorLink.hand` の中、ページに入るフレームが全部通る 1 か所）で、`liveInOtherSurface: false` を `true` に書き換える。ついでに、同じ (`requestId`, `channelId`) への 2 回目の `tool_permission_request` / `user_dialog_request` を落とす（`channelId` が無いものは落とさない）。チャンネル id は `launchClaude` のたびに乱数で採番されるので、再起動したページへの送り直しは通る。代償として、CLI が動いていないセッションでは Mac が `launch_claude` を転送するだけで送り直す request が無いので、transcript に残った未回答の質問は電話に出なくなる。attach_ok はどちらの場合かを言わないので電話では見分けられない。正しい直し場所は Mac 側で、`liveChannelOpen` のときだけ `liveInOtherSurface` を `true` にし、**同時に電話側の書き換えを外せば**この代償は消える（電話が `false` を書き換え続けると、Mac 側の区別が届かない）。
 
 **通知の履歴（`HistoryStore`）側ではない。** そちらは `requestId` で upsert 済み。
 
@@ -221,7 +221,7 @@ R=$(osascript -e 'tell application "System Events" to tell process "iPhone Mirro
 
 ### 遅い回線でライブ画面の読んでいた位置が飛ぶ問題
 
-**症状**: 回線が遅いと、ログを読んでいる途中で画面の位置が変わる。飛び方は 2 つある。
+**症状**: 回線が遅いと、ログを読んでいる途中で画面の位置が変わる。飛び方は 3 つある。
 
 1. **ページの作り直しで末尾に戻る。** Mac が resume を断ると（または電話が `since` を送れないと）、ページはゼロから作り直され、新しいページは末尾で開く。古いページは、新しいページに行が描けるまで「Updating…」付きで上に載っている。**直し方**: 外す直前に `MirrorReadingPosition` が古いページの行の ID（`data-row-id` / `data-bookmark-uuid`）と位置を読み、新しいページで同じ行を同じ位置に置く。基準は画面の中で始まる最初の行。上端で切れている行は、新しいページで後から伸びると、そのぶん（実測 21 px）下の文章がずれる。その行が無ければ下の行、上の行の順に探す。電話に届くのは最後の 10 ターンだけなので、それより古い所を読んでいたときは新しいページの先頭になる
    - 置いたあとも、行が伸びるたびに同じ位置へ置き直す（触れるまで、最長 30 秒）。作り直した直後の行は背が低く、本来は画面の外にある行が基準の行より上に入り込んで、画面の中で伸びる。WebKit の補正は上端が基準なので、これには効かない（230 px ずれた）
@@ -231,6 +231,11 @@ R=$(osascript -e 'tell application "System Events" to tell process "iPhone Mirro
    - **ロックして戻る経路では、新しい画面の `.task` が古い画面の `onDisappear` より約 20 ms 先に走る**（iOS 27.0）。古い画面が保存する前に取りに行くので、古いページも resume の起点も見つからず、毎回まるごと読み直していた。`MirrorSessionCache.replaceOnScreen` が、置き換えられる側を先に retire する
    - 対象は `LiveFirstConversation` だけ。Open on Mac の `MirrorLiveView` は古いページを持たないので末尾に戻る
 2. **慣性スクロール中に文章が飛ぶ。** mod が描きうる行は、描かれたあとに `engine_ui_render` を 1 行ずつ Mac に頼み、返事が来ると高さが変わる（31 → 178 px など。遅い回線では何秒も続く）。サムネイルも同じ。WebKit は上の行が伸びると `scrollTop` を補正する（`overflow-anchor`。iOS 27.0 で有効を確認）ので、止まっていれば文章は動かない。**慣性中は次のフレームで慣性側が位置を上書きして、補正が消える。** **直し方**: `MirrorScrollHold` が、スクロール中（`canopyScroll` で JS が知らせる）はこの返事と `img/` のアセットだけを待たせ、止まってから流す。上限は 10 秒。返事を待たせたまま離れたページは resume しない（流した返事へのページの次の依頼が、もう届かないため）
+3. **「Waiting for your plugins…」の仮置きが本物に変わるたびに、止まっていても文章が動く。** ページは、mod が触る種類の行を 1 行ずつ `engine_ui_render` で Mac に聞く（同時に数行。測ったときは 4 行）。その間は 25 pt ほどの仮置きを出し、答えが来ると 200 pt 前後の本物に変わる。**画面の中の**行が変わるので、画面の上端が基準の WebKit の補正は効かない。Mac の答えは 1〜2 ms なので、待ちは全部回線の往復。往復 300 ms・121 行で 21 秒、高さの変化 98 回だった。しかも Claude Code の内蔵の仕掛けが全部のツール行に掛かっているだけで、答えは「何も変えない」（296 行中 296 行）。**直し方**: `MirrorRowHooks` が、Mac から来る種類の一覧（`engine_ui_state_response` / `engine_surface_state` / `engine_hooks_kept`）を止め、一覧が来るたびに種類ごとに 1 回だけ自分で聞き、誰も掛けていない種類と、内蔵だけが掛けて何も変えない種類を一覧から消してページに渡す。答えが 5 秒来なければそのまま渡す。止めている間に離れたページは resume しない
+   - `hookedByBuiltIns` は行ではなく**種類全体**についての印。`Edit` の行だけに割り込む mod を入れた CLI では、`Bash` の行の答えからも消えた（2.1.358 で確認）。本物の mod が描く種類は一覧に残し、今までどおり待つ。文字を隠すための mod かもしれないため
+   - 答えは**フォルダごと**に覚え、次に開くとき、ページの `init` の応答と一緒に渡す（内蔵だけなら仮置きは最初から 0 個）。プラグインの設定か extension の版が変わったら使わない。extension が `engine_hooks_kept` を覚える方法と同じ考え方。残る穴も同じで、設定に出ない変化（プラグインの中身の更新、開発中の mod）のあとの 1 回目だけ、答えが来るまでの約 1 秒は素の行が出る
+   - `engine_hooks_kept` の `channelId` は**空文字**で来る。そのまま宛先に使うと `Channel not found` になる
+   - 見ている途中で mod を足しても、種類の一覧が同じなら知らせは来ない。電話に出るのは、次にページを作り直したとき
 
 注入 JS がページをスクロールするときは、**毎回、先に `wheel` イベントを出す**（Mac のスクリプトが入力とみなすのは 500 ms だけ）。**WebKit では、JS で作った `wheel` も本当に `deltaY` ぶんスクロールする**ので、`cancelable` にして取り消す（`__canopyMarkUserScroll`）。出さないと、Mac の `ScrollPreserveScript` が末尾から上への移動を「レイアウトのせい」とみなして末尾に戻す。extension は、高さが変わった回のスクロールを無視して末尾を追い続ける。
 
@@ -507,7 +512,7 @@ git rebase origin/main --update-refs
 
 | | |
 |---|---|
-| Swift テスト | 375（CI の床に合わせた値） |
+| Swift テスト | 393（CI の床に合わせた値） |
 | worker テスト | 137（2026-09-11 実測） |
 | `relay-event-probe.mjs` | 12 チェック全 PASS |
 | DO の append 1 件 | 248 rows_read（3 つの上限すべて満杯、2026-09-11 実測）/ 210（生きているセッション 1 本） |
